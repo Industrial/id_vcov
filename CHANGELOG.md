@@ -1,0 +1,14 @@
+# Changelog
+
+## Unreleased
+
+First version.
+
+- `id_vcov report|check --lcov FILE [--min N] [--format text|json|lcov]`: line
+  coverage of Voltaic source from cargo-llvm-cov's lcov, through the `.rs.map`
+  beside each generated `.rs`.
+- Test code (`#[cfg(test)]` items, `mod __vlt_tests`) and compiler-only lines are
+  dropped; a `.vlt` line is covered only when every generated line behind it ran.
+- Files with no map (hand-written Rust) are counted too.
+- `check` exits 1 under `--min`, else under `coverage.toml`'s `min`; nothing can
+  be excluded.

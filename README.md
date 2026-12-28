@@ -1,0 +1,64 @@
+# id_vcov
+
+Line coverage of [Voltaic](https://github.com/Industrial/voltaic) source, from
+llvm-cov, with a gate. Written in Voltaic on
+[id_effect](https://github.com/Industrial/id_effect).
+
+Voltaic compiles `.vlt` files to Rust in `OUT_DIR`, and writes a source map
+(`<file>.rs.map`) beside each generated file. cargo-llvm-cov measures the
+generated Rust. id_vcov reads its lcov and puts each measured line back on the
+`.vlt` line it came from:
+
+- test code (every `#[cfg(test)]` item, Voltaic's `test` blocks among them) and
+  lines only the compiler wrote are dropped;
+- a `.vlt` line is covered only when **every** generated line behind it ran.
+  Voltaic folds a guard ladder's arms onto one line
+  ([voltaic#734](https://github.com/Industrial/voltaic/issues/734)), so a line
+  where only some ran is *partial*, and partial is not covered;
+- a measured file with no map beside it is hand-written Rust, and counts as it is.
+
+Nothing can be excluded: no ignore comments, no exclude list.
+
+## Use
+
+```sh
+cargo llvm-cov --locked --no-report
+cargo llvm-cov report --no-default-ignore-filename-regex \
+  --ignore-filename-regex '/rustc/|/\.cargo/(registry|git)/|/nix/store/' \
+  --lcov --output-path target/cov.lcov
+id_vcov check --lcov target/cov.lcov
+```
+
+The report step keeps `target/` (where `OUT_DIR` is), which cargo-llvm-cov's
+default ignore pattern hides, and drops the toolchain and the dependencies.
+llvm-cov and llvm-profdata must come from the LLVM rustc was built with
+(`LLVM_COV`, `LLVM_PROFDATA`); `devenv.nix` here shows how, as a `coverage` script.
+
+id_vcov on the id_voomkiller fixture in `tests/fixtures` (`tests/golden/voomkiller.txt`):
+
+```text
+file                                           lines  covered  partial       %  uncovered
+src/daemon.vlt                                    31       31        0   100.0
+src/live.vlt                                      49       35        1    71.4  111~ 124-125 127 129 132 138-139 141 143 166-167 170-171
+src/policy.vlt                                    35       35        0   100.0
+src/ports.vlt                                      4        3        1    75.0  27~
+tests/fixtures/voomkiller/src/main.rs (rust)       3        0        0     0.0  3-5
+total                                            122      104        2    85.2
+~ partial: some of the generated lines of it ran, not all; not covered
+```
+
+- `report` prints; `check` also exits 1 under the minimum: `--min N`, else
+  `min = N` in `./coverage.toml`, the only thing that file may hold.
+- `--format json` for programs, `--format lcov` for lcov keyed by `.vlt` paths
+  (CI annotations); a partial line has count 0 there.
+- Exit 2 when it cannot measure: a missing or malformed file, a stale map. An lcov
+  that measured nothing fails `check`.
+
+## Install
+
+`nix run github:Industrial/id_vcov -- report --lcov target/cov.lcov`, or the
+overlay (`overlays.default`) for `pkgs.id_vcov`.
+
+## License
+
+MIT
