@@ -1,0 +1,273 @@
+-- From generated line counts to `.vlt` line coverage, and the arithmetic.
+--
+-- Each generated line lcov measured is test code (dropped), compiler-only
+-- (`-` in the map, dropped), or a line of a `.vlt` file. A `.vlt` line is
+-- covered only when every generated line behind it ran: Voltaic folds a guard
+-- ladder's arms onto one line (Industrial/voltaic#734), so a line where only
+-- some ran is "partial", and partial is not covered. A file lcov measured with
+-- no map beside it is hand-written Rust, and its lines count as they are.
+-- Nothing is excluded: there is no way to say "do not count this".
+
+import std::collections::{BTreeMap, BTreeSet}
+
+import crate::lcov::Lcov
+import crate::scan::test_lines
+import crate::sourcemap::SourceMap
+
+-- What one measured generated line is.
+@derive Debug Clone Copy PartialEq Eq
+pub data Fate
+  = Source u32
+  | Test
+  | Synthetic
+
+-- The counts of the generated lines behind one counted line: the least and
+-- the most. A hand-written Rust line has one count, so both are it.
+@derive Debug Clone Copy PartialEq Eq
+pub data Hits
+  pub least u64
+  pub most  u64
+
+pub covered : &Hits -> bool
+covered h = h.least > 0
+
+pub partial : &Hits -> bool
+partial h = h.least == 0 && h.most > 0
+
+-- One counted file: a `.vlt` file, or hand-written Rust (`hand`).
+@derive Debug Clone PartialEq Eq
+pub data FileCov
+  pub path  String
+  pub hand  bool
+  pub lines (BTreeMap u32 Hits)
+
+-- A generated file: its map, and which of its lines are test code.
+@derive Debug Clone PartialEq Eq
+pub data Generated
+  pub map   SourceMap
+  pub tests (BTreeSet u32)
+
+-- From a `.rs.map` and the `.rs` it describes.
+pub generated : &str -> &str -> Result Generated String
+generated map_text rust_text =
+  map = (crate::sourcemap::parse map_text)?
+  Ok (Generated {
+    map,
+    tests = test_lines rust_text,
+  })
+
+pub fate : &Generated -> u32 -> Result Fate String
+fate g line =
+  found = g.map.lines.get (&line)
+  | g.tests.contains (&line) = Ok Fate::Test
+  | found is Some (Some at)  = Ok (Fate::Source (*at))
+  | found is Some None       = Ok Fate::Synthetic
+  | _                        = Err "the generated file of {g.map.source} has a measured line {line} its map does not have: the map is stale"
+
+merge : &mut BTreeMap u32 Hits -> u32 -> u64 -> ()
+merge lines at count =
+  | lines.get (&at) is Some h =
+    both = Hits {
+      least = h.least.min count,
+      most = h.most.max count,
+    }
+    lines.insert at both
+  | _                         =
+    lines.insert at (Hits {
+      least = count,
+      most = count,
+    })
+  ()
+
+-- `path` without the `root/` in front of it, when it has one.
+pub relative : &str -> &str -> String
+relative root path =
+  base = root.trim_end_matches '/'
+  rest = (path.strip_prefix base).unwrap_or ""
+  | !(base.is_empty ()) && rest.starts_with '/' = ((rest.get (1..rest.len ())).unwrap_or "").to_string ()
+  | _                                           = path.to_string ()
+
+-- The files with a counted line, as FileCov.
+counted : BTreeMap String (BTreeMap u32 Hits) -> bool -> Vec FileCov
+counted files hand =
+  mut out = Vec::new () : Vec FileCov
+  mut it = files.into_iter ()
+  loop
+    Some (path, lines) = it.next () else break
+    | !(lines.is_empty ()) = out.push (FileCov {
+      path,
+      hand,
+      lines,
+    })
+  out
+
+-- Every counted file: the `.vlt` files by path, then the hand-written Rust by
+-- path relative to `root`. `generated` holds every measured file that has a
+-- map. Two generated files of one `.vlt` file (two builds of it) are one file.
+-- A file with no counted line is left out: there is nothing to count.
+pub measure : &Lcov -> &BTreeMap String Generated -> &str -> Result (Vec FileCov) String
+measure lcov generated root =
+  mut vlt  = BTreeMap::new () : BTreeMap String (BTreeMap u32 Hits)
+  mut hand = BTreeMap::new () : BTreeMap String (BTreeMap u32 Hits)
+  mut files = lcov.iter ()
+  loop
+    Some (sf, counts) = files.next () else break
+    | generated.get sf is Some g =
+      lines = (vlt.entry (g.map.source.clone ())).or_default ()
+      mut it = counts.iter ()
+      loop
+        Some (line, count) = it.next () else break
+        f = (fate g (*line))?
+        | f is Fate::Source at = merge lines at (*count)
+    | _                          =
+      lines = (hand.entry (relative root sf)).or_default ()
+      mut it = counts.iter ()
+      loop
+        Some (line, count) = it.next () else break
+        merge lines (*line) (*count)
+  mut out = counted vlt false
+  out.extend (counted hand true)
+  Ok out
+
+-- Line counts of a file or of all of them. `reached` counts the lines where
+-- any generated line ran, so `covered <= reached` always: the gap is the
+-- partial lines.
+@derive Debug Clone Copy PartialEq Eq Default
+pub data Summary
+  pub lines   u64
+  pub covered u64
+  pub partial u64
+  pub reached u64
+
+pub summary : &FileCov -> Summary
+summary f =
+  hits = f.lines.values ()
+  Summary {
+    lines = f.lines.len () as u64,
+    covered = (hits.clone ().filter (\h -> covered h)).count () as u64,
+    partial = (hits.clone ().filter (\h -> partial h)).count () as u64,
+    reached = (hits.filter (\h -> h.most > 0)).count () as u64,
+  }
+
+pub total : &[FileCov] -> Summary
+total files =
+  mut sum = Summary::default ()
+  mut it = files.iter ()
+  loop
+    Some f = it.next () else break
+    s = summary f
+    sum.lines += s.lines
+    sum.covered += s.covered
+    sum.partial += s.partial
+    sum.reached += s.reached
+  sum
+
+-- The covered share in tenths of a percent, rounded down, so that 94.96% is
+-- never shown as 95.0% beside a gate of 95 that it fails. None for no lines.
+pub tenths : &Summary -> Option u64
+tenths s =
+  | s.lines == 0 = None
+  | _            = Some (s.covered * 1000 / s.lines)
+
+-- Whether the covered share is at least `min` percent. Nothing measured fails:
+-- a coverage run that measured nothing is broken, not perfect.
+pub meets : &Summary -> u32 -> bool
+meets s min = s.lines > 0 && s.covered * 100 >= u64::from min * s.lines
+
+-- The lines that are not covered, partial ones among them.
+pub uncovered : &FileCov -> Vec u32
+uncovered f = ((f.lines.iter ().filter (\(_, h) -> !(covered h))).map (\(at, _) -> *at)).collect ()
+
+@cfg test
+map_of : &str -> Vec (u32, Option u32) -> SourceMap
+map_of source lines = SourceMap {
+  source = source.to_string (),
+  lines = lines.into_iter ().collect (),
+}
+
+@cfg test
+counts : &[(u32, u64)] -> BTreeMap u32 u64
+counts xs = xs.iter ().copied ().collect ()
+
+@cfg test
+gen : SourceMap -> &[u32] -> Generated
+gen map tests = Generated {
+  map,
+  tests = tests.iter ().copied ().collect (),
+}
+
+test "test lines and compiler-only lines are dropped, the rest land on their .vlt line"
+  g = gen (map_of "src/a.vlt" ([(1, Some 1), (2, None), (3, Some 2), (4, Some 3)].to_vec ())) (&[4])
+  assert_eq! \-> fate (&g) 1 \-> Ok (Fate::Source 1)
+  assert_eq! \-> fate (&g) 2 \-> Ok Fate::Synthetic
+  assert_eq! \-> fate (&g) 4 \-> Ok Fate::Test
+  assert! \-> (fate (&g) 5).is_err ()
+
+test "a compiler-only line with a count is still dropped"
+  g     = gen (map_of "src/a.vlt" ([(1, Some 1), (2, None)].to_vec ())) (&[])
+  lcov  = [("/o/a.rs".to_string (), counts (&[(1, 0), (2, 40)]))].into_iter ().collect () : Lcov
+  gens  = [("/o/a.rs".to_string (), g)].into_iter ().collect () : BTreeMap String Generated
+  files = (measure (&lcov) (&gens) "/r").expect "measured"
+  assert_eq! \-> files.len () \-> 1
+  assert_eq! \-> summary (&files[0]) \-> Summary { lines = 1, covered = 0, partial = 0, reached = 0 }
+
+test "a .vlt line is covered only when every generated line behind it ran"
+  g     = gen (map_of "src/a.vlt" ([(1, Some 1), (2, Some 1), (3, Some 2), (4, Some 2), (5, Some 3)].to_vec ())) (&[])
+  lcov  = [("/o/a.rs".to_string (), counts (&[(1, 3), (2, 0), (3, 1), (4, 1), (5, 0)]))].into_iter ().collect () : Lcov
+  gens  = [("/o/a.rs".to_string (), g)].into_iter ().collect () : BTreeMap String Generated
+  files = (measure (&lcov) (&gens) "/r").expect "measured"
+  assert_eq! \-> summary (&files[0]) \-> Summary { lines = 3, covered = 1, partial = 1, reached = 2 }
+  assert_eq! \-> uncovered (&files[0]) \-> [1, 3].to_vec ()
+  assert! \-> partial (&files[0].lines[&1])
+
+test "two builds of one .vlt file are one file"
+  m     = map_of "src/a.vlt" ([(1, Some 1), (2, Some 2)].to_vec ())
+  lcov  = [("/o1/a.rs".to_string (), counts (&[(1, 1), (2, 0)])), ("/o2/a.rs".to_string (), counts (&[(1, 1), (2, 2)]))].into_iter ().collect () : Lcov
+  gens  = [("/o1/a.rs".to_string (), gen (m.clone ()) (&[])), ("/o2/a.rs".to_string (), gen m (&[]))].into_iter ().collect () : BTreeMap String Generated
+  files = (measure (&lcov) (&gens) "/r").expect "measured"
+  assert_eq! \-> files.len () \-> 1
+  assert_eq! \-> summary (&files[0]) \-> Summary { lines = 2, covered = 1, partial = 1, reached = 2 }
+
+test "a file with no map is hand-written Rust, counted, after the .vlt files"
+  g     = gen (map_of "src/z.vlt" ([(1, Some 1)].to_vec ())) (&[])
+  lcov  = [("/r/src/main.rs".to_string (), counts (&[(3, 1), (4, 0)])), ("/o/z.rs".to_string (), counts (&[(1, 1)])), ("/elsewhere/x.rs".to_string (), counts (&[]))].into_iter ().collect () : Lcov
+  gens  = [("/o/z.rs".to_string (), g)].into_iter ().collect () : BTreeMap String Generated
+  files = (measure (&lcov) (&gens) "/r/").expect "measured"
+  kinds = (files.iter ().map (\f -> (f.path.clone (), f.hand))).collect () : Vec (String, bool)
+  assert_eq! \-> kinds \-> [("src/z.vlt".to_string (), false), ("src/main.rs".to_string (), true)].to_vec ()
+  t = total (&files)
+  assert_eq! \-> t \-> Summary { lines = 3, covered = 2, partial = 0, reached = 2 }
+  assert_eq! \-> tenths (&t) \-> Some 666
+
+test "a stale map is an error, not a guess"
+  g     = gen (map_of "src/a.vlt" ([(1, Some 1)].to_vec ())) (&[])
+  lcov  = [("/o/a.rs".to_string (), counts (&[(9, 1)]))].into_iter ().collect () : Lcov
+  gens  = [("/o/a.rs".to_string (), g)].into_iter ().collect () : BTreeMap String Generated
+  assert! \-> (measure (&lcov) (&gens) "/r").is_err ()
+
+@cfg test
+sum_of : u64 -> u64 -> Summary
+sum_of lines covered = Summary { lines, covered, partial = 0, reached = covered }
+
+test "the gate: at least min percent, and nothing measured fails"
+  assert! \-> meets (&sum_of 100 95) 95
+  assert! \-> !(meets (&sum_of 1000 949) 95)
+  assert! \-> meets (&sum_of 3 3) 100
+  assert! \-> meets (&sum_of 3 0) 0
+  assert! \-> !(meets (&sum_of 0 0) 0)
+  assert_eq! \-> tenths (&sum_of 1000 949) \-> Some 949
+  assert_eq! \-> tenths (&sum_of 10000 9496) \-> Some 949
+  assert_eq! \-> tenths (&sum_of 0 0) \-> None
+
+test "paths relative to the root, and only under it"
+  assert_eq! \-> relative "/r" "/r/src/main.rs" \-> "src/main.rs"
+  assert_eq! \-> relative "/r/" "/r/src/main.rs" \-> "src/main.rs"
+  assert_eq! \-> relative "/r" "/rs/main.rs" \-> "/rs/main.rs"
+  assert_eq! \-> relative "" "/r/main.rs" \-> "/r/main.rs"
+  assert_eq! \-> relative "/r" "src/main.rs" \-> "src/main.rs"
+
+test "generated: a map and its test lines"
+  g = (generated "voltaic-map 2 src/a.vlt\n1 1 1 1\n2 -\n3 2 1 1\n" "fn a() ()\n#[cfg(test)]\nfn t() ()\n").expect "generated"
+  assert_eq! \-> g.map.source \-> "src/a.vlt"
+  assert_eq! \-> g.tests \-> [2, 3].into_iter ().collect ()
+  assert! \-> (generated "nonsense" "").is_err ()

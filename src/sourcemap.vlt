@@ -1,0 +1,97 @@
+-- Reading Voltaic's source map, the `.rs.map` beside each generated `.rs`:
+--
+--   voltaic-map 2 src/app.vlt        the header: version, then the .vlt path
+--   12 9 3 5                         generated line 12 is .vlt line 9 (column 3; generated column 5)
+--   13 -                             generated line 13 has no .vlt line: a closing brace, a blank
+--
+-- Version 2 escapes the path as JSON strings are (`\\`, `\n`, `\r`); version 1
+-- wrote it as it was. Blank lines are skipped. The columns are not needed here:
+-- coverage is by line.
+
+import std::collections::BTreeMap
+
+@derive Debug Clone PartialEq Eq
+pub data SourceMap
+  -- The .vlt file, relative to its package.
+  pub source String
+  -- Generated line to its .vlt line; None for a line only the compiler wrote.
+  pub lines  (BTreeMap u32 (Option u32))
+
+-- A version 2 header path, unescaped.
+unescape : &str -> Result String String
+unescape text =
+  mut out = String::new ()
+  mut it  = text.chars ()
+  loop
+    Some c = it.next () else break
+    | c != '\\' = out.push c
+    | _         =
+      next = it.next ()
+      | next == Some '\\' = out.push '\\'
+      | next == Some 'n'  = out.push '\n'
+      | next == Some 'r'  = out.push '\r'
+      | _                 = return Err "a source map header path has an unknown escape: {text}"
+  Ok out
+
+-- `voltaic-map <version> <path>` as the path.
+header : &str -> Result String String
+header line =
+  mut parts = line.splitn 3 ' '
+  magic   = parts.next ()
+  version = parts.next ()
+  path    = (parts.next ()).unwrap_or ""
+  | magic != Some "voltaic-map" || path.is_empty () = Err "not a Voltaic source map: {line}"
+  | version == Some "1"                             = Ok $ path.to_string ()
+  | version == Some "2"                             = unescape path
+  | _                                               = Err "a Voltaic source map of a version id_vcov does not know: {line}"
+
+-- One record: `gen src_line src_col gen_col` or `gen -`.
+record : &str -> Option (u32, Option u32)
+record line =
+  fields = (line.split_whitespace ()).collect () : Vec (&str)
+  Ok generated = (fields[0]).parse () else return None
+  | fields.len () == 2 && fields[1] == "-" = Some (generated, None)
+  | fields.len () == 4                     =
+    Ok source = (fields[1]).parse () else return None
+    Some (generated, Some source)
+  | _                                      = None
+
+pub parse : &str -> Result SourceMap String
+parse text =
+  mut it = (text.lines ()).filter (\l -> !(l.trim ().is_empty ()))
+  Some first = it.next () else return Err "an empty source map".to_string ()
+  source = (header first)?
+  mut lines = BTreeMap::new () : BTreeMap u32 (Option u32)
+  loop
+    Some line = it.next () else break
+    Some (generated, at) = record line else return Err "{source}: not a source map record: {line}"
+    lines.insert generated at
+  Ok (SourceMap {
+    source,
+    lines,
+  })
+
+test "the header names the .vlt file, and each record its line"
+  got = (parse "voltaic-map 2 src/ports.vlt\n1 1 1 1\n2 -\n\n3 4 3 5\n").expect "parses"
+  assert_eq! \-> got.source \-> "src/ports.vlt"
+  assert_eq! \-> got.lines.len () \-> 3
+  assert_eq! \-> got.lines[&1] \-> Some 1
+  assert_eq! \-> got.lines[&2] \-> None
+  assert_eq! \-> got.lines[&3] \-> Some 4
+
+test "version 2 unescapes the path, version 1 takes it as written"
+  assert_eq! \-> ((parse "voltaic-map 2 src/a\\\\b c.vlt\n").expect "parses").source \-> "src/a\\b c.vlt"
+  assert_eq! \-> ((parse "voltaic-map 2 a\\nb\\rc\n").expect "parses").source \-> "a\nb\rc"
+  assert_eq! \-> ((parse "voltaic-map 1 src/a\\nb.vlt\n").expect "parses").source \-> "src/a\\nb.vlt"
+  assert! \-> (parse "voltaic-map 2 src/a\\tb.vlt\n").is_err ()
+  assert! \-> (parse "voltaic-map 2 src/a\\\n").is_err ()
+
+test "anything else is refused"
+  assert! \-> (parse "").is_err ()
+  assert! \-> (parse "voltaic-map 3 src/a.vlt\n").is_err ()
+  assert! \-> (parse "voltaic-map 2\n").is_err ()
+  assert! \-> (parse "something 2 src/a.vlt\n").is_err ()
+  assert! \-> (parse "voltaic-map 2 a.vlt\nx 1 1 1\n").is_err ()
+  assert! \-> (parse "voltaic-map 2 a.vlt\n1 x 1 1\n").is_err ()
+  assert! \-> (parse "voltaic-map 2 a.vlt\n1 2\n").is_err ()
+  assert_eq! \-> parse "voltaic-map 2 a.vlt\n1 1 1\n" \-> Err ("a.vlt: not a source map record: 1 1 1".to_string ())

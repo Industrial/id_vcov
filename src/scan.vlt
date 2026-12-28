@@ -1,0 +1,233 @@
+-- Which lines of a generated `.rs` are test code: every item under
+-- `#[cfg(test)]`, at any depth, which takes in Voltaic's `mod __vlt_tests`
+-- and every `@cfg test` helper. The map has no mark for them, so the
+-- generated Rust is read for them: strings, characters and comments are
+-- blanked first, so that only the code's own brackets are counted.
+
+import std::collections::BTreeSet
+
+-- A character that may continue an identifier, so that the `r` of `for"` or
+-- the `b` of `ab'` does not start a literal.
+ident : char -> bool
+ident c = c.is_alphanumeric () || c == '_'
+
+-- Where a `//` or `/* */` comment starting at `i` ends (one past it). Block
+-- comments nest.
+comment_end : &[char] -> usize -> Option usize
+comment_end cs i =
+  n = cs.len ()
+  | i + 1 >= n || cs[i] != '/'   = None
+  | cs[i + 1] == '/'             = Some $ (((i..n).find (\j -> cs[*j] == '\n')).unwrap_or n)
+  | cs[i + 1] != '*'             = None
+  | _                            =
+    mut depth = 0 : usize
+    mut j     = i
+    loop
+      | j + 1 >= n                          = return Some n
+      | cs[j] == '/' && cs[j + 1] == '*'    =
+        depth += 1
+        j += 2
+      | cs[j] == '*' && cs[j + 1] == '/'    =
+        depth -= 1
+        j += 2
+        | depth == 0 = return Some j
+      | _                                   = j += 1
+
+-- Where a string starting at `i` ends (one past its closing quote): `"…"`,
+-- `b"…"`, `c"…"`, and the raw `r"…"`, `r#"…"#`, `br#"…"#`, `cr"…"`. A prefix
+-- letter that ends an identifier is not a prefix.
+string_end : &[char] -> usize -> Option usize
+string_end cs i =
+  n        = cs.len ()
+  bc       = cs[i] == 'b' || cs[i] == 'c'
+  | cs[i] == '"'                         = Some $ quoted_end cs (i + 1)
+  | i > 0 && ident (cs[i - 1])           = None
+  | bc && i + 1 < n && cs[i + 1] == '"'  = Some $ quoted_end cs (i + 2)
+  | cs[i] == 'r'                         = raw_end cs (i + 1)
+  | bc && i + 1 < n && cs[i + 1] == 'r'  = raw_end cs (i + 2)
+  | _                                    = None
+
+-- One past the `"` that closes a string whose body starts at `i`, skipping escapes.
+quoted_end : &[char] -> usize -> usize
+quoted_end cs i =
+  n     = cs.len ()
+  mut j = i
+  loop
+    | j >= n          = return n
+    | cs[j] == '\\'   = j += 2
+    | cs[j] == '"'    = return j + 1
+    | _               = j += 1
+
+-- A raw string whose `#`s start at `i`: one past its closing `"#…`, or None
+-- when there is no `"` after the `#`s (`r` was an identifier after all).
+raw_end : &[char] -> usize -> Option usize
+raw_end cs i =
+  n       = cs.len ()
+  hashes  = ((i..n).take_while (\j -> cs[*j] == '#')).count ()
+  open    = i + hashes
+  | open >= n || cs[open] != '"' = None
+  | _                            =
+    mut j = open + 1
+    loop
+      | j >= n                                                                = return Some n
+      | cs[j] == '"' && j + hashes < n && ((1..hashes + 1).all (\d -> cs[j + d] == '#')) = return Some (j + 1 + hashes)
+      | _                                                                     = j += 1
+
+-- Where a character literal starting at `i` ends: `'x'`, `'\n'`, `'\u{1F600}'`,
+-- `b'x'`. A lifetime (`'a`, `'static`) is not one: None.
+char_end : &[char] -> usize -> Option usize
+char_end cs i =
+  n = cs.len ()
+  q =
+    | cs[i] == 'b' && !(i > 0 && ident (cs[i - 1])) && i + 1 < n && cs[i + 1] == '\'' = i + 1
+    | _                                                                              = i
+  | cs[q] != '\'' || q + 2 >= n = None
+  | cs[q + 1] == '\\'           = Some $ (((q + 3..n).find (\j -> cs[*j] == '\'')).map_or n (\j -> j + 1))
+  | cs[q + 2] == '\''           = Some (q + 3)
+  | _                           = None
+
+-- The text with every string, character literal and comment turned into
+-- spaces. Line breaks are kept, so each character stays on its line.
+pub blank : &str -> Vec char
+blank text =
+  cs      = text.chars ().collect () : Vec char
+  n       = cs.len ()
+  mut out = Vec::with_capacity n : Vec char
+  mut i   = 0 : usize
+  loop
+    | i >= n = break
+    skip = ((comment_end (&cs) i).or_else (\-> string_end (&cs) i)).or_else (\-> char_end (&cs) i)
+    | skip is Some end =
+      mut k = i
+      loop
+        | k >= end = break
+        | cs[k] == '\n' = out.push '\n'
+        | _             = out.push ' '
+        k += 1
+      i := end
+    | _                =
+      out.push (cs[i])
+      i += 1
+  out
+
+const CFG_TEST : &str = "#[cfg(test)]"
+
+-- Whether the code characters from `k` on spell `#[cfg(test)]`, spaces aside.
+cfg_test_at : &[char] -> &[usize] -> usize -> bool
+cfg_test_at cs code k =
+  want = CFG_TEST.chars ().collect () : Vec char
+  k + want.len () <= code.len () && ((0..want.len ()).all (\d -> cs[code[k + d]] == want[d]))
+
+-- One past the `]` that closes the `[` at code index `k`.
+attribute_end : &[char] -> &[usize] -> usize -> usize
+attribute_end cs code k =
+  mut depth = 0 : i64
+  mut j     = k
+  loop
+    | j >= code.len () = return j
+    c = cs[code[j]]
+    | c == '[' = depth += 1
+    | c == ']' =
+      depth -= 1
+      | depth == 0 = return j + 1
+    j += 1
+
+-- The code index of the last character of the item starting at code index `k`:
+-- its closing `}`, or the `;` that ends it. Further attributes come first.
+item_end : &[char] -> &[usize] -> usize -> usize
+item_end cs code k =
+  mut j = k
+  loop
+    | j + 1 < code.len () && cs[code[j]] == '#' && cs[code[j + 1]] == '[' = j := attribute_end cs code (j + 1)
+    | _                                                                    = break
+  mut depth = 0 : i64
+  loop
+    | j >= code.len () = return code.len () - 1
+    c = cs[code[j]]
+    | c == '(' || c == '[' || c == '{' = depth += 1
+    | c == ')' || c == ']'             = depth -= 1
+    | c == '}'                         =
+      depth -= 1
+      | depth <= 0 = return j
+    | c == ';' && depth == 0           = return j
+    j += 1
+
+-- The 1-based line of every character.
+line_of : &[char] -> Vec u32
+line_of cs =
+  mut out  = Vec::with_capacity (cs.len ()) : Vec u32
+  mut line = 1 : u32
+  mut it = cs.iter ()
+  loop
+    Some c = it.next () else break
+    out.push line
+    | *c == '\n' = line += 1
+  out
+
+-- The 1-based lines of every `#[cfg(test)]` item, its attribute lines included.
+pub test_lines : &str -> BTreeSet u32
+test_lines text =
+  cs      = blank text
+  lines   = line_of (&cs)
+  code    = ((0..cs.len ()).filter (\i -> !(cs[*i].is_whitespace ()))).collect () : Vec usize
+  width   = CFG_TEST.chars ().count ()
+  mut out = BTreeSet::new () : BTreeSet u32
+  mut k   = 0 : usize
+  loop
+    | k >= code.len () = break
+    | cfg_test_at (&cs) (&code) k =
+      end = item_end (&cs) (&code) (k + width)
+      out.extend (lines[code[k]]..=lines[code[end]])
+      k := end + 1
+    | _                           = k += 1
+  out
+
+@cfg test
+lines : &[u32] -> BTreeSet u32
+lines xs = xs.iter ().copied ().collect ()
+
+-- The fixtures are files: Rust's braces in a Voltaic string would be
+-- interpolations.
+@cfg test
+fixture : &str -> String
+fixture name =
+  path = ((std::path::Path::new (env! \-> "CARGO_MANIFEST_DIR")).join "tests/fixtures/scan").join (format! \-> "{name}.rs")
+  (std::fs::read_to_string path).expect "a scan fixture"
+
+test "a cfg(test) module, to its closing brace"
+  assert_eq! \-> test_lines (&fixture "module") \-> lines (&[3, 4, 5, 6, 7, 8, 9, 10])
+
+test "a cfg(test) item that ends at a semicolon, and one inside another module"
+  assert_eq! \-> test_lines (&fixture "items") \-> lines (&[1, 2, 5, 6, 7, 8, 9, 10, 11])
+
+test "a cfg(test) inside a cfg(test) module is part of it"
+  assert_eq! \-> test_lines (&fixture "nested") \-> lines (&[1, 2, 3, 4, 5])
+
+test "brackets in strings, characters and comments are not counted"
+  assert_eq! \-> test_lines (&fixture "literals") \-> lines (&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+
+test "cfg(test) written in a string or a comment is not an item"
+  assert_eq! \-> test_lines (&fixture "quoted") \-> BTreeSet::new ()
+
+@cfg test
+blanked : &str -> String
+blanked text = (blank text).into_iter ().collect ()
+
+-- `head`, then a space for every other character of `text`.
+@cfg test
+spaced : &str -> &str -> String
+spaced head text = head.to_string () + &(" ".repeat (text.chars ().count () - head.chars ().count ()))
+
+test "blanking keeps the code and the line breaks"
+  assert_eq! \-> blanked "a\"x\ny\"b // c\nd" \-> "a  \n  b     \nd"
+  assert_eq! \-> blanked "for\"s\" r#\"q\"# br\"z\" c\"w\" cr\"v\" b'x' x'a" \-> "for".to_string () + &(" ".repeat 33) + "x'a"
+  assert_eq! \-> blanked "r x b rb'" \-> "r x b rb'"
+
+test "unterminated literals and comments run to the end"
+  mut it = ["a \"open", "a /* open", "a r#\"open", "a '\\x4", "a b\"open"].iter ()
+  loop
+    Some text = it.next () else break
+    assert_eq! \-> blanked text \-> spaced "a" text
+  assert_eq! \-> test_lines "#[cfg(test)]\nfn t() (\n" \-> lines (&[1, 2])
+  assert_eq! \-> test_lines "#[cfg(test)]" \-> lines (&[1])
+  assert_eq! \-> test_lines "#[cfg(test)]\n#[cfg_attr(x, y)" \-> lines (&[1, 2])

@@ -1,0 +1,72 @@
+-- Reading lcov: which source files were measured, and how often each of their
+-- lines ran. Only `SF:` and `DA:` matter here; functions, branches and the
+-- summary lines are llvm-cov's, and id_vcov counts lines.
+
+import std::collections::BTreeMap
+
+-- Line number to the number of times it ran.
+pub type Counts = BTreeMap u32 u64
+
+-- Every measured file, by its `SF:` path.
+pub type Lcov = BTreeMap String Counts
+
+-- `DA:<line>,<count>[,<checksum>]` as (line, count).
+da_fields : &str -> Option (u32, u64)
+da_fields rest =
+  mut parts = rest.split ','
+  Some line = parts.next () else return None
+  Some count = parts.next () else return None
+  Ok at = line.trim ().parse () else return None
+  Ok n = count.trim ().parse () else return None
+  | at == 0 = None
+  | _       = Some (at, n)
+
+-- The files and their line counts. A file named twice (llvm-cov writes one
+-- record per file, but lcov files are also concatenated) has its counts added.
+pub parse : &str -> Result Lcov String
+parse text =
+  mut files   = BTreeMap::new () : Lcov
+  mut current = None : Option String
+  mut number  = 0 : usize
+  mut it = text.lines ()
+  loop
+    Some raw = it.next () else break
+    number += 1
+    line = raw.trim ()
+    | line.strip_prefix "SF:" is Some path =
+      (files.entry (path.to_string ())).or_default ()
+      current := Some (path.to_string ())
+    | line == "end_of_record" =
+      current := None
+    | line.strip_prefix "DA:" is Some rest =
+      Some name = current.clone () else return Err "lcov line {number}: DA: outside a SF: record"
+      Some (at, n) = da_fields rest else return Err "lcov line {number}: not a DA: line: {line}"
+      counts = (files.entry name).or_default ()
+      count = (counts.entry at).or_insert 0
+      *count := count.saturating_add n
+  Ok files
+
+test "lines and counts by file"
+  text = "TN:\nSF:/a/x.rs\nFN:3,f\nDA:3,0\nDA:4,12\nLF:2\nLH:1\nend_of_record\nSF:/a/y.rs\nDA:1,1,abc\nend_of_record\n"
+  got = (parse text).expect "parses"
+  assert_eq! \-> got.len () \-> 2
+  assert_eq! \-> got["/a/x.rs"][&3] \-> 0
+  assert_eq! \-> got["/a/x.rs"][&4] \-> 12
+  assert_eq! \-> got["/a/y.rs"][&1] \-> 1
+
+test "a file named twice has its counts added"
+  got = (parse "SF:x\nDA:1,2\nend_of_record\nSF:x\nDA:1,3\nDA:2,0\nend_of_record\n").expect "parses"
+  assert_eq! \-> got["x"][&1] \-> 5
+  assert_eq! \-> got["x"][&2] \-> 0
+
+test "an empty lcov has no files, and a file with no lines is still a file"
+  assert_eq! \-> (parse "").expect "parses" \-> BTreeMap::new ()
+  assert_eq! \-> ((parse "SF:x\nend_of_record\n").expect "parses")["x"].len () \-> 0
+
+test "a DA: line out of place or out of shape is refused, with its line number"
+  assert_eq! \-> parse "DA:1,1\n" \-> Err ("lcov line 1: DA: outside a SF: record".to_string ())
+  assert_eq! \-> parse "SF:x\nDA:1\n" \-> Err ("lcov line 2: not a DA: line: DA:1".to_string ())
+  assert! \-> (parse "SF:x\nDA:a,1\n").is_err ()
+  assert! \-> (parse "SF:x\nDA:1,-1\n").is_err ()
+  assert! \-> (parse "SF:x\nDA:0,1\n").is_err ()
+  assert! \-> (parse "SF:x\nend_of_record\nDA:1,1\n").is_err ()
