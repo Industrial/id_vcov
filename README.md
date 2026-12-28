@@ -9,15 +9,22 @@ Voltaic compiles `.vlt` files to Rust in `OUT_DIR`, and writes a source map
 generated Rust. id_vcov reads its lcov and puts each measured line back on the
 `.vlt` line it came from:
 
-- test code (every `#[cfg(test)]` item, Voltaic's `test` blocks among them) and
-  lines only the compiler wrote are dropped;
+- test code and lines only the compiler wrote are dropped. Test code is every
+  `#[cfg(test)]` item (Voltaic's `test` blocks among them) and every `.vlt` file
+  under `tests/` (its map path, relative to its package, starts with `tests/`):
+  the integration tests. What counts is the rest, in practice `src/`;
 - a `.vlt` line is covered only when **every** generated line behind it ran.
   Voltaic folds a guard ladder's arms onto one line
   ([voltaic#734](https://github.com/Industrial/voltaic/issues/734)), so a line
   where only some ran is *partial*, and partial is not covered;
+- in a workspace, one map path from two packages (each package's `src/lib.vlt`)
+  is one row per package, named `<pkg>/<path>` after the `build/<pkg>-<hash>/out/`
+  its generated file is in. Two builds of one package are one row;
 - a measured file with no map beside it is hand-written Rust, and counts as it is.
 
-Nothing can be excluded: no ignore comments, no exclude list.
+Nothing can be excluded: no ignore comments, no exclude list. Dropping test code
+is not an exclusion: it is what a coverage measure is not about, and there is no
+setting for it.
 
 ## Use
 

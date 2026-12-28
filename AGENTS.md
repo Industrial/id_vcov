@@ -45,6 +45,13 @@ VCOV_BLESS=1 devenv shell -- cargo test    # rewrite tests/golden; read the diff
   no path filter. `coverage.toml` holds `min = N` and nothing else, and id_vcov
   refuses anything more. An edge without a test seam gets a capability and an
   in-memory implementation, not an exception.
+- Test code does not count (owner decision D1): every `#[cfg(test)]` item, and
+  every `.vlt` file whose map path (relative to its package) starts with
+  `tests/`. That is the definition of test code, fixed in `measure.vlt`, not a
+  setting; do not make it configurable or widen it into a path filter.
+- In a workspace, one map path from two packages is one row per package
+  (`<pkg>/<path>`, `<pkg>` from the `build/<pkg>-<hash>/out/` of the lcov `SF:`);
+  two builds of one package merge.
 - A `.vlt` line is covered only when every generated line behind it ran
   (Industrial/voltaic#734: guard arms fold onto one line). Do not relax this to
   any-hit while that issue is open.
