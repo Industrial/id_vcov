@@ -81,13 +81,13 @@ minimum o config =
 
 -- The files the lcov names that have a map beside them, given the maps read.
 pub mapped : &Lcov -> Vec (Option String) -> Vec (String, String)
-mapped lcov maps = ((lcov.keys ().zip (maps.into_iter ())).filter_map (\(sf, m) -> m.map (\text -> (sf.clone (), text)))).collect ()
+mapped lcov maps = ((lcov.keys ().zip maps).filter_map (\(sf, m) -> m.map (\text -> (sf.clone (), text)))).collect ()
 
 -- Each mapped file's map and test lines, from the maps and the generated Rust read.
 pub sources : Vec (String, String) -> Vec (Option String) -> Result (BTreeMap String Generated) Problem
 sources maps generated_rust =
   mut out = BTreeMap::new () : BTreeMap String Generated
-  mut it = maps.into_iter ().zip (generated_rust.into_iter ())
+  mut it = maps.into_iter ().zip generated_rust
   loop
     Some ((sf, map_text), text) = it.next () else break
     Some rust_text = text else return Err $ Problem::Unreadable sf ("it has a map beside it, but is gone".to_string ())
@@ -343,6 +343,10 @@ test "help and version print and exit 0; a bad command line exits 2 with the usa
   assert_eq! \-> bad.out \-> ""
   assert! \-> bad.err.starts_with "id_vcov: --lcov FILE is needed"
 
+-- Files, the paths that cannot be read, and what stderr says.
+@cfg test
+type Case = (Vec (&'static str, &'static str), Vec (&'static str), &'static str)
+
 test "what cannot be read or understood exits 2, never 0"
   cases = [
     (inputs_with (&[]), ["/t/a.rs.map"].to_vec (), "id_vcov: cannot read /t/a.rs.map: denied\n"),
@@ -351,7 +355,7 @@ test "what cannot be read or understood exits 2, never 0"
     ([("c.lcov", "DA:1,1\n")].to_vec (), Vec::new (), "id_vcov: lcov line 1: DA: outside a SF: record\n"),
     ([("c.lcov", LCOV), ("/t/a.rs.map", "voltaic-map 9 x\n"), ("/t/a.rs", RUST)].to_vec (), Vec::new (), "id_vcov: a Voltaic source map of a version id_vcov does not know: voltaic-map 9 x\n"),
     ([("c.lcov", "SF:/t/a.rs\nDA:99,1\nend_of_record\n"), ("/t/a.rs.map", MAP), ("/t/a.rs", RUST)].to_vec (), Vec::new (), "id_vcov: the generated file of src/a.vlt has a measured line 99 its map does not have: the map is stale\n"),
-  ].to_vec () : Vec (Vec (&str, &str), Vec (&str), &str)
+  ].to_vec () : Vec Case
   mut it = cases.iter ()
   loop
     Some (files, unreadable, said) = it.next () else break

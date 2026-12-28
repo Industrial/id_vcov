@@ -194,9 +194,7 @@ total files =
 -- The covered share in tenths of a percent, rounded down, so that 94.96% is
 -- never shown as 95.0% beside a gate of 95 that it fails. None for no lines.
 pub tenths : &Summary -> Option u64
-tenths s =
-  | s.lines == 0 = None
-  | _            = Some (s.covered * 1000 / s.lines)
+tenths s = (s.covered * 1000).checked_div s.lines
 
 -- Whether the covered share is at least `min` percent. Nothing measured fails:
 -- a coverage run that measured nothing is broken, not perfect.

@@ -14,7 +14,7 @@ pub type Lcov = BTreeMap String Counts
 da_fields : &str -> Option (u32, u64)
 da_fields rest =
   mut parts = rest.split ','
-  Some line = parts.next () else return None
+  line = (parts.next ()).unwrap_or ""
   Some count = parts.next () else return None
   Ok at = line.trim ().parse () else return None
   Ok n = count.trim ().parse () else return None
