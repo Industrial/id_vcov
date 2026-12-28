@@ -101,25 +101,54 @@ counted files hand =
     })
   out
 
+-- One measured generated line, on the `.vlt` line it came from.
+@derive Debug Clone PartialEq Eq
+pub data Attributed
+  pub sf        String
+  pub generated u32
+  pub source    String
+  pub line      u32
+  pub count     u64
+
+-- Every measured generated line that is neither test code nor compiler-only,
+-- each once, on its `.vlt` line. `generated` holds every measured file that
+-- has a map.
+pub attribute : &Lcov -> &BTreeMap String Generated -> Result (Vec Attributed) String
+attribute lcov generated =
+  mut out = Vec::new () : Vec Attributed
+  mut files = lcov.iter ()
+  loop
+    Some (sf, counts) = files.next () else break
+    Some g = generated.get sf else continue
+    mut it = counts.iter ()
+    loop
+      Some (line, count) = it.next () else break
+      f = (fate g (*line))?
+      | f is Fate::Source at = out.push (Attributed {
+        sf = sf.clone (),
+        generated = *line,
+        source = g.map.source.clone (),
+        line = at,
+        count = *count,
+      })
+  Ok out
+
 -- Every counted file: the `.vlt` files by path, then the hand-written Rust by
--- path relative to `root`. `generated` holds every measured file that has a
--- map. Two generated files of one `.vlt` file (two builds of it) are one file.
--- A file with no counted line is left out: there is nothing to count.
+-- path relative to `root`. Two generated files of one `.vlt` file (two builds
+-- of it) are one file. A file with no counted line is left out: there is
+-- nothing to count.
 pub measure : &Lcov -> &BTreeMap String Generated -> &str -> Result (Vec FileCov) String
 measure lcov generated root =
   mut vlt  = BTreeMap::new () : BTreeMap String (BTreeMap u32 Hits)
   mut hand = BTreeMap::new () : BTreeMap String (BTreeMap u32 Hits)
+  mut attributed = ((attribute lcov generated)?).into_iter ()
+  loop
+    Some a = attributed.next () else break
+    merge ((vlt.entry a.source).or_default ()) a.line a.count
   mut files = lcov.iter ()
   loop
     Some (sf, counts) = files.next () else break
-    | generated.get sf is Some g =
-      lines = (vlt.entry (g.map.source.clone ())).or_default ()
-      mut it = counts.iter ()
-      loop
-        Some (line, count) = it.next () else break
-        f = (fate g (*line))?
-        | f is Fate::Source at = merge lines at (*count)
-    | _                          =
+    | !(generated.contains_key sf) =
       lines = (hand.entry (relative root sf)).or_default ()
       mut it = counts.iter ()
       loop

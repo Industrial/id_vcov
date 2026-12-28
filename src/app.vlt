@@ -1,0 +1,365 @@
+-- id_vcov as an id_effect program over the capabilities in `ports.vlt`: read
+-- the lcov, the maps beside the files it names and the generated Rust they
+-- describe, then print and set the exit status. Every decision is a plain
+-- function (`cli`, `measure`, `render`, and `outcome` here); the effects only
+-- read and write, so the tests below run the whole program on in-memory files.
+
+import std::collections::BTreeMap
+
+import id_effect::{Effect, Need, Never, fail, need, succeed}
+
+import crate::cli::{Command, Format, Mode, Options, USAGE, parse_args, parse_config}
+import crate::lcov::Lcov
+import crate::measure::{FileCov, Generated, generated, measure, meets, total}
+import crate::ports::{Exit, Fs, Problem, Stderr, Stdout, VcovEnv}
+
+pub const CONFIG : &str = "coverage.toml"
+
+pub const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
+
+-- What the program was given: its arguments (the program's name left out) and
+-- the directory it runs in, against which hand-written Rust paths are shown.
+@derive Debug Clone PartialEq Eq
+pub data Invocation
+  pub args (Vec String)
+  pub cwd  String
+
+-- What to print and the exit status: 0, or 1 when `check` is under its minimum.
+-- `note` goes to stderr.
+@derive Debug Clone PartialEq Eq
+pub data Outcome
+  pub output String
+  pub note   (Option String)
+  pub code   u8
+
+lift : given <A: Send + 'static> Result A Problem -> Effect A Problem VcovEnv
+lift result =
+  | result is Ok a  = succeed a
+  | result is Err e = fail e
+
+malformed : given <A> Result A String -> Result A Problem
+malformed result = result.map_err Problem::Malformed
+
+read : Vec String -> Effect (Vec (Option String)) Problem VcovEnv
+read paths =
+  fs : Need Fs = need ()
+  fs.flat_map (move \f -> (f.inner.read paths).any_env ())
+
+say : String -> Effect () Never VcovEnv
+say text =
+  out : Need Stdout = need ()
+  out.flat_map (move \o -> (o.inner.print text).any_env ())
+
+warn : String -> Effect () Never VcovEnv
+warn text =
+  err : Need Stderr = need ()
+  err.flat_map (move \e -> (e.inner.print text).any_env ())
+
+exit_with : u8 -> Effect () Never VcovEnv
+exit_with code =
+  exit : Need Exit = need ()
+  exit.flat_map (move \x -> (x.inner.exit code).any_env ())
+
+-- Print, then set the status.
+finish : Outcome -> Effect () Problem VcovEnv
+finish o =
+  code = o.code
+  shown = say o.output
+  noted =
+    | o.note is Some note = shown.flat_map (move \_ -> warn note)
+    | _                   = shown
+  (noted.flat_map (move \_ -> exit_with code)).widen ()
+
+-- The minimum to hold `check` to: --min, else coverage.toml's `min`. `report`
+-- needs none.
+pub minimum : &Options -> Option String -> Result (Option u32) Problem
+minimum o config =
+  | o.min is Some n          = Ok (Some n)
+  | o.mode == Mode::Report   = Ok None
+  | config is Some text      = (malformed (parse_config (&text))).map Some
+  | _                        = Err $ Problem::Usage "check needs --min N, or a {CONFIG} here with `min = N`"
+
+-- The files the lcov names that have a map beside them, given the maps read.
+pub mapped : &Lcov -> Vec (Option String) -> Vec (String, String)
+mapped lcov maps = ((lcov.keys ().zip (maps.into_iter ())).filter_map (\(sf, m) -> m.map (\text -> (sf.clone (), text)))).collect ()
+
+-- Each mapped file's map and test lines, from the maps and the generated Rust read.
+pub sources : Vec (String, String) -> Vec (Option String) -> Result (BTreeMap String Generated) Problem
+sources maps generated_rust =
+  mut out = BTreeMap::new () : BTreeMap String Generated
+  mut it = maps.into_iter ().zip (generated_rust.into_iter ())
+  loop
+    Some ((sf, map_text), text) = it.next () else break
+    Some rust_text = text else return Err $ Problem::Unreadable sf ("it has a map beside it, but is gone".to_string ())
+    g = (malformed (generated (&map_text) (&rust_text)))?
+    out.insert sf g
+  Ok out
+
+-- What to print and how to exit, from what was measured.
+pub outcome : &Options -> &[FileCov] -> Option u32 -> Outcome
+outcome o files min =
+  t      = total files
+  output =
+    | o.format == Format::Json = crate::render::json files min
+    | o.format == Format::Lcov = crate::render::lcov files
+    | _                        = crate::render::text files min
+  failed = o.mode == Mode::Check && min.is_some_and (\m -> !(meets (&t) m))
+  note   =
+    | o.mode == Mode::Check && o.format == Format::Lcov = min.map (\m -> crate::render::verdict (&t) m + "\n")
+    | _                                                 = None
+  code   =
+    | failed = 1
+    | _      = 0
+  Outcome {
+    output,
+    note,
+    code,
+  }
+
+-- The lcov and the minimum, from the lcov's text and coverage.toml's, as read.
+pub inputs : &Options -> Option String -> Option String -> Result (Lcov, Option u32) Problem
+inputs o lcov_text config =
+  Some text = lcov_text else return Err (Problem::Unreadable (o.lcov.clone ()) ("no such file".to_string ()))
+  lcov = (malformed (crate::lcov::parse (&text)))?
+  min  = (minimum o config)?
+  Ok (lcov, min)
+
+-- The outcome, once the maps and the generated Rust are read.
+pub settle : &Options -> &str -> &Lcov -> Option u32 -> Vec (String, String) -> Vec (Option String) -> Result Outcome Problem
+settle o cwd lcov min maps generated_rust =
+  g     = (sources maps generated_rust)?
+  files = (malformed (measure lcov (&g) cwd))?
+  Ok (outcome o (&files) min)
+
+-- The maps read: read the generated Rust of each mapped file, then finish.
+with_maps : Options -> String -> Lcov -> Option u32 -> Vec (Option String) -> Effect () Problem VcovEnv
+with_maps o cwd lcov min maps =
+  found = mapped (&lcov) maps
+  paths = (found.iter ().map (\(sf, _) -> sf.clone ())).collect () : Vec String
+  (read paths).flat_map (move \texts -> (lift (settle (&o) (&cwd) (&lcov) min found texts)).flat_map finish)
+
+-- The lcov and coverage.toml read: parse them, then read the maps.
+with_lcov : Options -> String -> Vec (Option String) -> Effect () Problem VcovEnv
+with_lcov o cwd texts =
+  mut it = texts.into_iter ()
+  lcov_text = (it.next ()).flatten ()
+  config    = (it.next ()).flatten ()
+  | inputs (&o) lcov_text config is Err e          = fail e
+  | inputs (&o) lcov_text config is Ok (lcov, min) =
+    paths = (lcov.keys ().map (\sf -> sf.clone () + ".map")).collect () : Vec String
+    (read paths).flat_map (move \maps -> with_maps o cwd lcov min maps)
+
+run : Invocation -> Effect () Problem VcovEnv
+run inv =
+  command = parse_args (&inv.args)
+  | command is Err why                  = fail $ Problem::Usage why
+  | command is Ok (Command::Help)       = finish (Outcome {
+    output = USAGE.to_string () + "\n",
+    note = None,
+    code = 0,
+  })
+  | command is Ok (Command::Version)    = finish (Outcome {
+    output = "id_vcov {VERSION}\n",
+    note = None,
+    code = 0,
+  })
+  | command is Ok (Command::Run o)      =
+    cwd = inv.cwd.clone ()
+    (read ([o.lcov.clone (), CONFIG.to_string ()].to_vec ())).flat_map (move \texts -> with_lcov o cwd texts)
+
+-- Said on stderr, and exit 2.
+complain : Problem -> Effect () Never VcovEnv
+complain p =
+  usage =
+    | p is Problem::Usage _ = "\n{USAGE}"
+    | _                     = String::new ()
+  (warn "id_vcov: {p}{usage}\n").flat_map (move \_ -> exit_with 2)
+
+-- The program. It cannot fail: every problem is said, and ends in exit 2.
+pub program : Invocation -> Effect () Never VcovEnv
+program inv = (run inv).catch complain
+
+-- In-memory capabilities: files from a map, and printers and an exit status
+-- that record what they were given.
+
+@cfg test
+import std::sync::{Arc, Mutex, PoisonError}
+
+@cfg test
+import id_effect::{Layer, run_test, sync}
+
+@cfg test
+import crate::ports::{Exiting, Files, Printer, env}
+
+@cfg test
+data MemoryFiles
+  files      (BTreeMap String String)
+  unreadable (Vec String)
+
+@cfg test
+instance Files MemoryFiles
+  read : &Self -> Vec String -> Effect (Vec (Option String)) Problem
+  read it paths =
+    | paths.iter ().find (\p -> it.unreadable.contains p) is Some p = fail $ Problem::Unreadable (p.clone ()) ("denied".to_string ())
+    | _                                                              = succeed $ (paths.iter ().map (\p -> (it.files.get p).cloned ())).collect ()
+
+@cfg test
+data Recorder
+  text (Arc (Mutex String))
+
+@cfg test
+instance Printer Recorder
+  print : &Self -> String -> Effect () Never
+  print it text =
+    kept = Arc::clone $ &it.text
+    sync $ move \-> (kept.lock ().unwrap_or_else PoisonError::into_inner).push_str (&text)
+
+@cfg test
+data StatusRecorder
+  code (Arc (Mutex (Option u8)))
+
+@cfg test
+instance Exiting StatusRecorder
+  exit : &Self -> u8 -> Effect () Never
+  exit it code =
+    kept = Arc::clone $ &it.code
+    sync $ move \-> store (&kept) code
+
+@cfg test
+store : &Mutex (Option u8) -> u8 -> ()
+store cell code =
+  mut held = cell.lock ().unwrap_or_else PoisonError::into_inner
+  *held := Some code
+  ()
+
+-- What a run printed and the status it set.
+@derive Debug Clone PartialEq Eq
+@cfg test
+data Ran
+  out  String
+  err  String
+  code (Option u8)
+
+-- The program, run on `files` (and `unreadable`), with `args`, in /repo.
+@cfg test
+ran : &[(&str, &str)] -> &[&str] -> &[&str] -> Ran
+ran files unreadable args =
+  out  = Arc::new $ Mutex::new $ String::new ()
+  err  = Arc::new $ Mutex::new $ String::new ()
+  code = Arc::new $ Mutex::new None
+  fs = Fs {
+    inner = Arc::new (MemoryFiles {
+      files = (files.iter ().map (\(p, t) -> (p.to_string (), t.to_string ()))).collect (),
+      unreadable = (unreadable.iter ().map (\p -> p.to_string ())).collect (),
+    }),
+  }
+  printed = Stdout {
+    inner = Arc::new (Recorder {
+      text = Arc::clone $ &out,
+    }),
+  }
+  warned = Stderr {
+    inner = Arc::new (Recorder {
+      text = Arc::clone $ &err,
+    }),
+  }
+  status = Exit {
+    inner = Arc::new (StatusRecorder {
+      code = Arc::clone $ &code,
+    }),
+  }
+  inv = Invocation {
+    args = (args.iter ().map (\a -> a.to_string ())).collect (),
+    cwd = "/repo".to_string (),
+  }
+  layer = Layer::succeed $ env fs printed warned status
+  _exit = run_test $ (program inv).provide_layer layer
+  Ran {
+    out = (out.lock ().unwrap_or_else PoisonError::into_inner).clone (),
+    err = (err.lock ().unwrap_or_else PoisonError::into_inner).clone (),
+    code = *(code.lock ().unwrap_or_else PoisonError::into_inner),
+  }
+
+-- One generated file `/t/a.rs` of `src/a.vlt`: .vlt line 1 behind generated
+-- lines 1 and 2, line 2 behind 3, a compiler-only line 4, and a test at 5-6.
+@cfg test
+const MAP : &str = "voltaic-map 2 src/a.vlt\n1 1 1 1\n2 1 1 5\n3 2 1 1\n4 -\n5 3 1 1\n6 4 1 1\n"
+
+@cfg test
+const RUST : &str = "a\nb\nc\n)\n#[cfg(test)]\nfn t() ()\n"
+
+@cfg test
+const LCOV : &str = "SF:/t/a.rs\nDA:1,1\nDA:2,1\nDA:3,0\nDA:4,7\nDA:5,1\nDA:6,1\nend_of_record\nSF:/repo/src/main.rs\nDA:2,1\nend_of_record\n"
+
+@cfg test
+inputs_with : &[(&'static str, &'static str)] -> Vec (&'static str, &'static str)
+inputs_with extra =
+  mut all = [("c.lcov", LCOV), ("/t/a.rs.map", MAP), ("/t/a.rs", RUST)].to_vec ()
+  all.extend_from_slice extra
+  all
+
+test "report: the table, exit 0, whatever the share"
+  r = ran (&inputs_with (&[])) (&[]) (&["report", "--lcov", "c.lcov"])
+  assert_eq! \-> r.code \-> Some 0
+  assert_eq! \-> r.err \-> ""
+  assert! \-> r.out.contains "src/a.vlt" && r.out.contains "src/main.rs (rust)" \-> "{r.out}"
+  assert! \-> r.out.contains "\ntotal                    3        2        0    66.6\n" \-> "{r.out}"
+
+test "check: under --min is exit 1, at it exit 0"
+  under = ran (&inputs_with (&[])) (&[]) (&["check", "--lcov", "c.lcov", "--min", "67"])
+  assert_eq! \-> under.code \-> Some 1
+  assert! \-> under.out.ends_with "minimum 67%: FAILED, 66.6% is below it\n" \-> "{under.out}"
+  at = ran (&inputs_with (&[])) (&[]) (&["check", "--lcov", "c.lcov", "--min", "66"])
+  assert_eq! \-> at.code \-> Some 0
+  assert! \-> at.out.ends_with "minimum 66%: met\n"
+
+test "check without --min takes coverage.toml's, and needs one"
+  toml = ran (&inputs_with (&[("coverage.toml", "min = 95\n")])) (&[]) (&["check", "--lcov", "c.lcov"])
+  assert_eq! \-> toml.code \-> Some 1
+  none = ran (&inputs_with (&[])) (&[]) (&["check", "--lcov", "c.lcov"])
+  assert_eq! \-> none.code \-> Some 2
+  assert! \-> none.err.starts_with "id_vcov: check needs --min N, or a coverage.toml here with `min = N`\nusage:" \-> "{none.err}"
+  bad = ran (&inputs_with (&[("coverage.toml", "min = 95\nexclude = []\n")])) (&[]) (&["check", "--lcov", "c.lcov"])
+  assert_eq! \-> bad.code \-> Some 2
+  assert_eq! \-> bad.err \-> "id_vcov: coverage.toml holds only `min = N`, not: exclude = []\n"
+  flag = ran (&inputs_with (&[("coverage.toml", "min = 95\n")])) (&[]) (&["check", "--lcov", "c.lcov", "--min", "50"])
+  assert_eq! \-> flag.code \-> Some 0
+
+test "JSON and lcov output; check in lcov says its verdict on stderr"
+  json = ran (&inputs_with (&[])) (&[]) (&["report", "--lcov", "c.lcov", "--format", "json"])
+  assert! \-> json.out.starts_with "{{\"files\":[{{\"path\":\"src/a.vlt\",\"kind\":\"vlt\",\"lines\":2,\"covered\":1," \-> "{json.out}"
+  lcov = ran (&inputs_with (&[])) (&[]) (&["check", "--lcov", "c.lcov", "--format", "lcov", "--min", "95"])
+  assert_eq! \-> lcov.out \-> "SF:src/a.vlt\nDA:1,1\nDA:2,0\nLF:2\nLH:1\nend_of_record\nSF:src/main.rs\nDA:2,1\nLF:1\nLH:1\nend_of_record\n"
+  assert_eq! \-> lcov.err \-> "minimum 95%: FAILED, 66.6% is below it\n"
+  assert_eq! \-> lcov.code \-> Some 1
+
+test "help and version print and exit 0; a bad command line exits 2 with the usage"
+  help = ran (&[]) (&[]) (&["--help"])
+  assert_eq! \-> (help.out.clone (), help.code) \-> (USAGE.to_string () + "\n", Some 0)
+  version = ran (&[]) (&[]) (&["--version"])
+  assert_eq! \-> (version.out.clone (), version.code) \-> ("id_vcov {VERSION}\n", Some 0)
+  bad = ran (&[]) (&[]) (&["report"])
+  assert_eq! \-> bad.code \-> Some 2
+  assert_eq! \-> bad.out \-> ""
+  assert! \-> bad.err.starts_with "id_vcov: --lcov FILE is needed"
+
+test "what cannot be read or understood exits 2, never 0"
+  cases = [
+    (inputs_with (&[]), ["/t/a.rs.map"].to_vec (), "id_vcov: cannot read /t/a.rs.map: denied\n"),
+    ([("c.lcov", LCOV), ("/t/a.rs.map", MAP)].to_vec (), Vec::new (), "id_vcov: cannot read /t/a.rs: it has a map beside it, but is gone\n"),
+    (Vec::new (), Vec::new (), "id_vcov: cannot read c.lcov: no such file\n"),
+    ([("c.lcov", "DA:1,1\n")].to_vec (), Vec::new (), "id_vcov: lcov line 1: DA: outside a SF: record\n"),
+    ([("c.lcov", LCOV), ("/t/a.rs.map", "voltaic-map 9 x\n"), ("/t/a.rs", RUST)].to_vec (), Vec::new (), "id_vcov: a Voltaic source map of a version id_vcov does not know: voltaic-map 9 x\n"),
+    ([("c.lcov", "SF:/t/a.rs\nDA:99,1\nend_of_record\n"), ("/t/a.rs.map", MAP), ("/t/a.rs", RUST)].to_vec (), Vec::new (), "id_vcov: the generated file of src/a.vlt has a measured line 99 its map does not have: the map is stale\n"),
+  ].to_vec () : Vec (Vec (&str, &str), Vec (&str), &str)
+  mut it = cases.iter ()
+  loop
+    Some (files, unreadable, said) = it.next () else break
+    r = ran files unreadable (&["report", "--lcov", "c.lcov"])
+    assert_eq! \-> (r.err.as_str (), r.code) \-> (*said, Some 2)
+    assert_eq! \-> r.out \-> ""
+
+test "an empty lcov measures nothing, and check fails on it"
+  r = ran (&[("c.lcov", "")]) (&[]) (&["check", "--lcov", "c.lcov", "--min", "0"])
+  assert_eq! \-> r.code \-> Some 1
+  assert! \-> r.out.ends_with "minimum 0%: FAILED, no lines were measured\n"

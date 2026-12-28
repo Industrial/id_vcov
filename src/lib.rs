@@ -36,4 +36,6 @@ macro_rules! voltaic {
     )*};
 }
 
-voltaic!(lcov, sourcemap, scan, measure, render);
+voltaic!(
+    lcov, sourcemap, scan, measure, render, cli, ports, app, live
+);

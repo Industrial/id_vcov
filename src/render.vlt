@@ -1,7 +1,7 @@
 -- What id_vcov prints: a table for people, JSON for programs, and lcov keyed
 -- by the `.vlt` paths for CI annotations.
 
-import crate::measure::{FileCov, Summary, covered, meets, partial, summary, tenths, total, uncovered}
+import crate::measure::{FileCov, Summary, meets, partial, summary, tenths, total, uncovered}
 
 -- `tenths` as a percentage with one decimal, or `-` for nothing measured.
 percent : &Summary -> String
@@ -37,7 +37,7 @@ flush out run =
   ()
 
 -- The verdict line under the table, for `check`.
-verdict : &Summary -> u32 -> String
+pub verdict : &Summary -> u32 -> String
 verdict s min =
   | s.lines == 0  = "minimum {min}%: FAILED, no lines were measured"
   | meets s min   = "minimum {min}%: met"

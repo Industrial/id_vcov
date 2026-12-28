@@ -1,0 +1,2 @@
+file    lines  covered  partial       %  uncovered
+total       0        0        0       -

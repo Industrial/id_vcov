@@ -1,0 +1,134 @@
+-- The command line and `coverage.toml`, read without touching anything.
+
+pub const USAGE : &str = "usage: id_vcov report --lcov FILE [--min N] [--format text|json|lcov]\n       id_vcov check  --lcov FILE [--min N] [--format text|json|lcov]\n\n  report  line coverage of the .vlt source (and the hand-written Rust) from llvm-cov's lcov\n  check   the same, and exit 1 when the covered share is under the minimum:\n          --min N, else `min = N` in ./coverage.toml\n\n  A .vlt line is covered when every generated line behind it ran. Nothing can be excluded.\n  id_vcov --version | --help"
+
+@derive Debug Clone Copy PartialEq Eq
+pub data Format
+  = Text
+  | Json
+  | Lcov
+
+@derive Debug Clone Copy PartialEq Eq
+pub data Mode
+  = Report
+  | Check
+
+@derive Debug Clone PartialEq Eq
+pub data Options
+  pub mode   Mode
+  pub lcov   String
+  pub min    (Option u32)
+  pub format Format
+
+@derive Debug Clone PartialEq Eq
+pub data Command
+  = Run Options
+  | Help
+  | Version
+
+-- A percentage: a whole number from 0 to 100.
+percentage : &str -> Option u32
+percentage text =
+  Ok n = text.trim ().parse () else return None
+  | n <= 100 = Some n
+  | _        = None
+
+format_named : &str -> Option Format
+format_named name =
+  | name == "text" = Some Format::Text
+  | name == "json" = Some Format::Json
+  | name == "lcov" = Some Format::Lcov
+  | _              = None
+
+-- The arguments after the program's name.
+pub parse_args : &[String] -> Result Command String
+parse_args args =
+  first = (args.first ()).map_or "" (\a -> a.as_str ())
+  mode  =
+    | first == "report"                                  = Mode::Report
+    | first == "check"                                   = Mode::Check
+    | first == "--help" || first == "-h" || first == "help" = return Ok Command::Help
+    | first == "--version"                               = return Ok Command::Version
+    | first.is_empty ()                                  = return Err "report or check?".to_string ()
+    | _                                                  = return Err "no command named {first}"
+  mut lcov   = None : Option String
+  mut min    = None : Option u32
+  mut format = Format::Text
+  mut it = args.iter ().skip 1
+  loop
+    Some flag = it.next () else break
+    Some value = it.next () else return Err "{flag} needs a value"
+    | flag == "--lcov"   = lcov := Some (value.clone ())
+    | flag == "--min"    =
+      Some n = percentage value else return Err "--min takes a whole percentage, 0 to 100, not {value}"
+      min := Some n
+    | flag == "--format" =
+      Some f = format_named value else return Err "--format is text, json or lcov, not {value}"
+      format := f
+    | _                  = return Err "no option named {flag}"
+  Some file = lcov else return Err "--lcov FILE is needed: the lcov that cargo llvm-cov wrote".to_string ()
+  Ok (Command::Run (Options {
+    mode,
+    lcov = file,
+    min,
+    format,
+  }))
+
+-- `coverage.toml`: `min = N` and nothing else (comments and blank lines aside).
+-- There is deliberately nowhere to list exclusions.
+pub parse_config : &str -> Result u32 String
+parse_config text =
+  mut min = None : Option u32
+  mut it = text.lines ()
+  loop
+    Some raw = it.next () else break
+    line = (((raw.split '#').next ()).unwrap_or "").trim ()
+    | line.is_empty ()                     = ()
+    | line.split_once '=' is Some (key, value) && key.trim () == "min" =
+      Some n = percentage value else return Err "coverage.toml: min is a whole percentage, 0 to 100, not {value.trim ()}"
+      min := Some n
+    | _                                    = return Err "coverage.toml holds only `min = N`, not: {line}"
+  min.ok_or ("coverage.toml has no `min = N`".to_string ())
+
+@cfg test
+words : &[&str] -> Vec String
+words xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
+
+@cfg test
+run : Mode -> &str -> Option u32 -> Format -> Command
+run mode lcov min format = Command::Run (Options {
+  mode,
+  lcov = lcov.to_string (),
+  min,
+  format,
+})
+
+test "report and check, with their options"
+  assert_eq! \-> parse_args (&words (&["report", "--lcov", "c.lcov"])) \-> Ok (run Mode::Report "c.lcov" None Format::Text)
+  assert_eq! \-> parse_args (&words (&["check", "--min", "95", "--lcov", "c.lcov", "--format", "json"])) \-> Ok (run Mode::Check "c.lcov" (Some 95) Format::Json)
+  assert_eq! \-> parse_args (&words (&["check", "--lcov", "c.lcov", "--format", "lcov", "--format", "text"])) \-> Ok (run Mode::Check "c.lcov" None Format::Text)
+  assert_eq! \-> parse_args (&words (&["report", "--lcov", "c.lcov", "--format", "lcov"])) \-> Ok (run Mode::Report "c.lcov" None Format::Lcov)
+
+test "help and version"
+  assert_eq! \-> parse_args (&words (&["--help"])) \-> Ok Command::Help
+  assert_eq! \-> parse_args (&words (&["-h"])) \-> Ok Command::Help
+  assert_eq! \-> parse_args (&words (&["help"])) \-> Ok Command::Help
+  assert_eq! \-> parse_args (&words (&["--version"])) \-> Ok Command::Version
+
+test "what is refused, and why"
+  assert_eq! \-> parse_args (&[]) \-> Err ("report or check?".to_string ())
+  assert_eq! \-> parse_args (&words (&["cover"])) \-> Err ("no command named cover".to_string ())
+  assert_eq! \-> parse_args (&words (&["report"])) \-> Err ("--lcov FILE is needed: the lcov that cargo llvm-cov wrote".to_string ())
+  assert_eq! \-> parse_args (&words (&["report", "--lcov"])) \-> Err ("--lcov needs a value".to_string ())
+  assert_eq! \-> parse_args (&words (&["report", "--exclude", "x"])) \-> Err ("no option named --exclude".to_string ())
+  assert! \-> (parse_args (&words (&["check", "--lcov", "c", "--min", "101"]))).is_err ()
+  assert! \-> (parse_args (&words (&["check", "--lcov", "c", "--min", "9.5"]))).is_err ()
+  assert! \-> (parse_args (&words (&["check", "--lcov", "c", "--format", "html"]))).is_err ()
+
+test "coverage.toml is min and nothing else"
+  assert_eq! \-> parse_config "min = 95\n" \-> Ok 95
+  assert_eq! \-> parse_config "# the gate\n\nmin=80 # rises, never falls\n" \-> Ok 80
+  assert_eq! \-> parse_config "min = 10\nmin = 20\n" \-> Ok 20
+  assert_eq! \-> parse_config "" \-> Err ("coverage.toml has no `min = N`".to_string ())
+  assert_eq! \-> parse_config "exclude = [\"src/live.vlt\"]\n" \-> Err ("coverage.toml holds only `min = N`, not: exclude = [\"src/live.vlt\"]".to_string ())
+  assert_eq! \-> parse_config "min = high\n" \-> Err ("coverage.toml: min is a whole percentage, 0 to 100, not high".to_string ())

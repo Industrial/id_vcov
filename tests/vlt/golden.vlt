@@ -1,0 +1,92 @@
+-- Real and made-up coverage through the library, against known numbers and
+-- the tables in tests/golden. VCOV_BLESS=1 rewrites the tables.
+--
+-- tests/fixtures/voomkiller is the coverage spike's run on id_voomkiller 0.1.4
+-- (cargo-llvm-cov 0.9.2, rustc 1.99.1): the generated `.rs` and `.rs.map`
+-- files and the lcov, its paths made relative to this repository.
+-- tests/fixtures/synthetic holds one case each: a statement over several
+-- generated lines, a compiler-only line with a count, a cfg(test) inside a
+-- cfg(test), and a file with no map.
+
+import std::collections::BTreeMap
+import std::path::{Path, PathBuf}
+
+import id_vcov::measure::{FileCov, Generated, Summary, generated, measure, partial, summary, total, uncovered}
+import id_vcov::render::text
+
+at : &str -> PathBuf
+at rel = (Path::new (env! \-> "CARGO_MANIFEST_DIR")).join rel
+
+-- What id_vcov measures from an lcov under tests/fixtures, its paths relative
+-- to this repository.
+measured : &str -> Vec FileCov
+measured lcov_path =
+  lcov = (id_vcov::lcov::parse (&(std::fs::read_to_string (at lcov_path)).expect "the lcov")).expect "an lcov"
+  mut gens = BTreeMap::new () : BTreeMap String Generated
+  mut it = lcov.keys ()
+  loop
+    Some sf = it.next () else break
+    Ok map_text = std::fs::read_to_string (at (&"{sf}.map")) else continue
+    rust_text = (std::fs::read_to_string (at sf)).expect "the generated Rust"
+    gens.insert (sf.clone ()) ((generated (&map_text) (&rust_text)).expect "a map")
+  (measure (&lcov) (&gens) "").expect "measured"
+
+file : &[FileCov] -> &str -> FileCov
+file files path = ((files.iter ().find (\f -> f.path == path)).expect "the file").clone ()
+
+vlt_total : &[FileCov] -> Summary
+vlt_total files =
+  vlt = ((files.iter ().filter (\f -> !(f.hand))).cloned ()).collect () : Vec FileCov
+  total (&vlt)
+
+-- The table, against tests/golden/<name>.txt.
+golden : &str -> &[FileCov] -> ()
+golden name files =
+  got  = text files None
+  path = at (&"tests/golden/{name}.txt")
+  | (std::env::var_os "VCOV_BLESS").is_some () = (std::fs::write (&path) (&got)).expect "written"
+  | _                                          = assert_eq! \-> got \-> (std::fs::read_to_string (&path)).unwrap_or_default ()
+  ()
+
+test "id_voomkiller: 119 counted .vlt lines, 104 covered, ports.vlt:27 partial"
+  files = measured "tests/fixtures/voomkiller/cov.lcov"
+  paths = (files.iter ().map (\f -> f.path.clone ())).collect () : Vec String
+  assert_eq! \-> paths \-> ["src/daemon.vlt", "src/live.vlt", "src/policy.vlt", "src/ports.vlt", "tests/fixtures/voomkiller/src/main.rs"].to_vec ()
+  v = vlt_total (&files)
+  assert_eq! \-> (v.lines, v.covered, v.reached) \-> (119, 104, 106)
+  ports = file (&files) "src/ports.vlt"
+  assert! \-> partial (&ports.lines[&27])
+  assert_eq! \-> summary (&ports) \-> Summary { lines = 4, covered = 3, partial = 1, reached = 4 }
+  live = file (&files) "src/live.vlt"
+  assert_eq! \-> uncovered (&live) \-> [111, 124, 125, 127, 129, 132, 138, 139, 141, 143, 166, 167, 170, 171].to_vec ()
+  assert! \-> partial (&live.lines[&111])
+  assert_eq! \-> summary (&file (&files) "src/daemon.vlt") \-> Summary { lines = 31, covered = 31, partial = 0, reached = 31 }
+  assert_eq! \-> summary (&file (&files) "src/policy.vlt") \-> Summary { lines = 35, covered = 35, partial = 0, reached = 35 }
+  -- The binary's main.rs, never run by the tests: hand-written Rust counts too.
+  assert_eq! \-> summary (&file (&files) "tests/fixtures/voomkiller/src/main.rs") \-> Summary { lines = 3, covered = 0, partial = 0, reached = 0 }
+  assert_eq! \-> total (&files) \-> Summary { lines = 122, covered = 104, partial = 2, reached = 106 }
+  golden "voomkiller" (&files)
+
+test "synthetic: a statement over several lines, a counted compiler-only line, nested cfg(test), no map"
+  files = measured "tests/fixtures/synthetic/cov.lcov"
+  -- One of the four generated lines of .vlt line 2 never ran: partial.
+  multi = file (&files) "src/multi.vlt"
+  assert_eq! \-> summary (&multi) \-> Summary { lines = 2, covered = 1, partial = 1, reached = 2 }
+  -- The `}` that ran five times is the compiler's: only line 1 counts, and it never ran.
+  assert_eq! \-> summary (&file (&files) "src/dash.vlt") \-> Summary { lines = 1, covered = 0, partial = 0, reached = 0 }
+  -- The unrun lines are test code at two depths; what is left ran.
+  nested = file (&files) "src/nested.vlt"
+  counted = nested.lines.keys ().copied ().collect () : Vec u32
+  assert_eq! \-> counted \-> [2].to_vec ()
+  assert_eq! \-> summary (&nested) \-> Summary { lines = 1, covered = 1, partial = 0, reached = 1 }
+  main = file (&files) "tests/fixtures/synthetic/src/main.rs"
+  assert! \-> main.hand
+  assert_eq! \-> summary (&main) \-> Summary { lines = 2, covered = 1, partial = 0, reached = 1 }
+  assert_eq! \-> total (&files) \-> Summary { lines = 6, covered = 3, partial = 1, reached = 4 }
+  golden "synthetic" (&files)
+
+test "an empty lcov measures nothing"
+  files = measured "tests/fixtures/synthetic/empty.lcov"
+  assert! \-> files.is_empty ()
+  assert_eq! \-> total (&files) \-> Summary::default ()
+  golden "empty" (&files)

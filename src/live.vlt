@@ -1,0 +1,139 @@
+-- The real capabilities: the file system, stdout, stderr and the exit status.
+-- Plus the program edge: one layer that provides them, and `start`, which runs
+-- the program and returns the status it set.
+--
+-- This is the only file that touches the machine. Its tests run against the
+-- real machine; the program is tested on in-memory capabilities in `app.vlt`.
+
+import std::io::{ErrorKind, Write}
+import std::process::ExitCode
+import std::sync::Arc
+import std::sync::atomic::{AtomicU8, Ordering}
+
+import id_effect::{Effect, Layer, Never, fail, succeed, suspend, sync}
+
+import crate::app::{Invocation, program}
+import crate::ports::{Exit, Exiting, Files, Fs, Printer, Problem, Stderr, Stdout, VcovEnv, env}
+
+-- A program that dies (a panic) never sets a status: it exits with this.
+pub const DIED : u8 = 101
+
+-- Each path's text; None when there is none. Any other failure to read is a
+-- problem: a file that is there but cannot be read must not count as absent.
+pub read_each : Vec String -> Result (Vec (Option String)) Problem
+read_each paths =
+  mut out = Vec::new () : Vec (Option String)
+  mut it = paths.into_iter ()
+  loop
+    Some path = it.next () else break
+    read = std::fs::read_to_string (&path)
+    | read is Ok text                               = out.push (Some text)
+    | read is Err e && e.kind () == ErrorKind::NotFound = out.push None
+    | read is Err e                                 = return Err $ Problem::Unreadable path (e.to_string ())
+  Ok out
+
+data LiveFiles = LiveFiles
+
+instance Files LiveFiles
+  read : &Self -> Vec String -> Effect (Vec (Option String)) Problem
+  read it paths = suspend $ move \-> settled $ read_each paths
+
+settled : Result (Vec (Option String)) Problem -> Effect (Vec (Option String)) Problem
+settled result =
+  | result is Ok texts = succeed texts
+  | result is Err e    = fail e
+
+-- Written whole; a closed pipe is not worth a panic.
+data StdoutPrinter = StdoutPrinter
+
+instance Printer StdoutPrinter
+  print : &Self -> String -> Effect () Never
+  print it text = sync $ move \-> written (std::io::stdout ().lock ()) text
+
+data StderrPrinter = StderrPrinter
+
+instance Printer StderrPrinter
+  print : &Self -> String -> Effect () Never
+  print it text = sync $ move \-> written (std::io::stderr ().lock ()) text
+
+written : given <W: Write> W -> String -> ()
+written sink text =
+  mut sink = sink
+  (sink.write_all (text.as_bytes ())).ok ()
+  (sink.flush ()).ok ()
+  ()
+
+-- The status, kept for `start` to return.
+data LiveExit
+  code (Arc AtomicU8)
+
+instance Exiting LiveExit
+  exit : &Self -> u8 -> Effect () Never
+  exit it code =
+    kept = Arc::clone $ &it.code
+    sync $ move \-> kept.store code Ordering::SeqCst
+
+-- The live environment, its status kept in `code`.
+pub layer : Arc AtomicU8 -> Layer VcovEnv Never
+layer code = Layer::succeed $ env (Fs {
+  inner = Arc::new LiveFiles,
+}) (Stdout {
+  inner = Arc::new StdoutPrinter,
+}) (Stderr {
+  inner = Arc::new StderrPrinter,
+}) (Exit {
+  inner = Arc::new (LiveExit {
+    code,
+  }),
+})
+
+-- The program, on the live environment, with this process's arguments.
+pub start : ExitCode
+start =
+  code = Arc::new $ AtomicU8::new DIED
+  args = ((std::env::args_os ()).skip 1).map (\a -> a.to_string_lossy ().into_owned ())
+  cwd  = (std::env::current_dir ()).map_or (String::new ()) (\d -> d.to_string_lossy ().into_owned ())
+  inv  = Invocation {
+    args = args.collect (),
+    cwd,
+  }
+  _ran = ((program inv).provide_layer (layer (Arc::clone $ &code))).block_on ()
+  ExitCode::from $ code.load Ordering::SeqCst
+
+@cfg test
+scratch : &str -> std::path::PathBuf
+scratch tag =
+  dir = (std::env::temp_dir ()).join (format! \-> "id_vcov-live-{tag}-{std::process::id ()}")
+  (std::fs::create_dir_all (&dir)).expect "a scratch directory"
+  dir
+
+test "a file is read, a missing one is None, and an unreadable one is a problem"
+  dir  = scratch "read"
+  file = dir.join "a.txt"
+  (std::fs::write (&file) "text").expect "written"
+  name = \p : &std::path::Path -> p.to_string_lossy ().into_owned ()
+  assert_eq! \-> read_each ([name (&file), name (&dir.join "none")].to_vec ()) \-> Ok ([Some ("text".to_string ()), None].to_vec ())
+  denied = read_each ([name (&dir)].to_vec ())
+  assert! \-> matches!(denied, Err(Problem::Unreadable(_, _)))
+  (std::fs::remove_dir_all (&dir)).ok ()
+
+test "the live capabilities read, print and keep the status"
+  dir  = scratch "caps"
+  file = dir.join "b.txt"
+  (std::fs::write (&file) "b").expect "written"
+  got = (LiveFiles.read ([file.to_string_lossy ().into_owned ()].to_vec ())).block_on ()
+  assert! \-> matches!(got, id_effect::Exit::Success(ref v) if v == &[Some("b".to_string())])
+  bad = (LiveFiles.read ([dir.to_string_lossy ().into_owned ()].to_vec ())).block_on ()
+  assert! \-> matches!(bad, id_effect::Exit::Failure(_))
+  out = (StdoutPrinter.print (String::new ())).block_on ()
+  assert! \-> matches!(out, id_effect::Exit::Success(()))
+  err = (StderrPrinter.print (String::new ())).block_on ()
+  assert! \-> matches!(err, id_effect::Exit::Success(()))
+  code = Arc::new $ AtomicU8::new DIED
+  kept = LiveExit {
+    code = Arc::clone $ &code,
+  }
+  set = (kept.exit 3).block_on ()
+  assert! \-> matches!(set, id_effect::Exit::Success(()))
+  assert_eq! \-> code.load Ordering::SeqCst \-> 3
+  (std::fs::remove_dir_all (&dir)).ok ()

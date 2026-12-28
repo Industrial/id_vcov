@@ -1,0 +1,193 @@
+-- What must hold for any coverage, not only for the runs we have seen.
+
+import proptest::prelude::*
+
+import id_vcov::measure::{Fate, fate, generated, measure, attribute, summary, total}
+import id_vcov::render::text
+
+rust """
+  use std::collections::{BTreeMap, BTreeSet};
+
+  /// One generated file: its map records (`None` for `-`), which of its lines
+  /// are test code, and the count of each line lcov measured.
+  #[derive(Debug, Clone)]
+  struct GenFile {
+      source: String,
+      map: Vec<Option<u32>>,
+      tests: BTreeSet<u32>,
+      counts: BTreeMap<u32, u64>,
+  }
+
+  fn gen_file(index: usize) -> impl Strategy<Value = GenFile> {
+      (
+          // Two generated files may share a .vlt file: two builds of it.
+          0..3usize,
+          prop::collection::vec(prop::option::weighted(0.8, 1..25u32), 1..40),
+      )
+          .prop_flat_map(move |(source, map)| {
+              let n = map.len() as u32;
+              (
+                  Just(source),
+                  Just(map),
+                  prop::collection::btree_set(1..=n, 0..(n as usize / 3 + 1)),
+                  prop::collection::btree_map(1..=n, 0..4u64, 0..=(n as usize)),
+              )
+          })
+          .prop_map(move |(source, map, tests, counts)| GenFile {
+              source: format!("src/{}.vlt", (source + index) % 3),
+              map,
+              tests,
+              counts,
+          })
+  }
+
+  fn world() -> impl Strategy<Value = Vec<GenFile>> {
+      (1..5usize).prop_flat_map(|n| (0..n).map(gen_file).collect::<Vec<_>>())
+  }
+
+  fn sf(i: usize) -> String {
+      format!("/out/g{i}.rs")
+  }
+
+  /// The text of the map, its records in the order `keys` sorts them.
+  fn map_text(f: &GenFile, keys: &[u32]) -> String {
+      let mut records: Vec<(u32, String)> = f
+          .map
+          .iter()
+          .enumerate()
+          .map(|(i, m)| {
+              let line = i as u32 + 1;
+              let record = match m {
+                  Some(src) => format!("{line} {src} 1 1\n"),
+                  None => format!("{line} -\n"),
+              };
+              (keys.get(i).copied().unwrap_or(0), record)
+          })
+          .collect();
+      records.sort_by_key(|(k, _)| *k);
+      let body: String = records.into_iter().map(|(_, r)| r).collect();
+      format!("voltaic-map 2 {}\n{body}", f.source)
+  }
+
+  /// The generated Rust: each test line a one-line cfg(test) item.
+  fn rust_text(f: &GenFile) -> (String, BTreeSet<u32>) {
+      let n = f.map.len() as u32;
+      let lines: Vec<&str> = (1..=n)
+          .map(|line| if f.tests.contains(&line) { "#[cfg(test)] fn t() { x(); }" } else { "x();" })
+          .collect();
+      (lines.join("\n") + "\n", f.tests.clone())
+  }
+
+  /// The lcov: one record per file, records and DA lines in the order the keys sort them.
+  fn lcov_text(files: &[GenFile], keys: &[u32]) -> String {
+      let mut records: Vec<(u32, String)> = Vec::new();
+      for (i, f) in files.iter().enumerate() {
+          let mut das: Vec<(u32, String)> = f
+              .counts
+              .iter()
+              .enumerate()
+              .map(|(j, (line, count))| (keys.get(i * 64 + j + 7).copied().unwrap_or(0), format!("DA:{line},{count}\n")))
+              .collect();
+          das.sort_by_key(|(k, _)| *k);
+          let body: String = das.into_iter().map(|(_, d)| d).collect();
+          records.push((keys.get(i).copied().unwrap_or(0), format!("SF:{}\n{body}end_of_record\n", sf(i))));
+      }
+      records.sort_by_key(|(k, _)| *k);
+      records.into_iter().map(|(_, r)| r).collect()
+  }
+
+  fn measured(files: &[GenFile], keys: &[u32]) -> (id_vcov::lcov::Lcov, BTreeMap<String, id_vcov::measure::Generated>) {
+      let lcov = id_vcov::lcov::parse(&lcov_text(files, keys)).expect("an lcov");
+      let mut gens = BTreeMap::new();
+      for (i, f) in files.iter().enumerate() {
+          let (rust, _) = rust_text(f);
+          gens.insert(sf(i), generated(&map_text(f, keys), &rust).expect("a map"));
+      }
+      (lcov, gens)
+  }
+
+  fn the_rust_text_marks_the_intended_lines() {
+      proptest!(|(files in world())| {
+          for f in &files {
+              let (rust, tests) = rust_text(f);
+              prop_assert_eq!(id_vcov::scan::test_lines(&rust), tests);
+          }
+      });
+  }
+
+  fn every_hit_never_counts_more_than_any_hit() {
+      proptest!(|(files in world())| {
+          let (lcov, gens) = measured(&files, &[]);
+          let counted = measure(&lcov, &gens, "").expect("measured");
+          for f in &counted {
+              let s = summary(f);
+              prop_assert!(s.covered <= s.reached && s.reached <= s.lines);
+              prop_assert_eq!(s.covered + s.partial, s.reached);
+          }
+          let t = total(&counted);
+          prop_assert!(t.covered <= t.reached);
+          // Any-hit, worked out independently: a .vlt line some generated line of which ran.
+          let attributed = attribute(&lcov, &gens).expect("attributed");
+          let any: BTreeSet<(String, u32)> =
+              attributed.iter().filter(|a| a.count > 0).map(|a| (a.source.clone(), a.line)).collect();
+          prop_assert_eq!(t.reached, any.len() as u64);
+      });
+  }
+
+  fn every_counted_generated_line_is_attributed_exactly_once() {
+      proptest!(|(files in world())| {
+          let (lcov, gens) = measured(&files, &[]);
+          let attributed = attribute(&lcov, &gens).expect("attributed");
+          let mut seen: BTreeMap<(String, u32), usize> = BTreeMap::new();
+          for a in &attributed {
+              *seen.entry((a.sf.clone(), a.generated)).or_default() += 1;
+          }
+          for (name, counts) in &lcov {
+              let g = &gens[name];
+              for line in counts.keys() {
+                  let times = seen.get(&(name.clone(), *line)).copied().unwrap_or(0);
+                  match fate(g, *line).expect("a fate") {
+                      Fate::Source(at) => {
+                          prop_assert_eq!(times, 1);
+                          let a = attributed.iter().find(|a| &a.sf == name && a.generated == *line).unwrap();
+                          prop_assert_eq!(a.line, at);
+                          prop_assert_eq!(&a.source, &g.map.source);
+                          prop_assert_eq!(a.count, counts[line]);
+                      }
+                      Fate::Test | Fate::Synthetic => prop_assert_eq!(times, 0),
+                  }
+              }
+          }
+          prop_assert_eq!(seen.values().sum::<usize>(), attributed.len());
+          // And the counted .vlt lines are exactly the attributed ones.
+          let counted = measure(&lcov, &gens, "").expect("measured");
+          let lines: BTreeSet<(String, u32)> =
+              counted.iter().flat_map(|f| f.lines.keys().map(move |l| (f.path.clone(), *l))).collect();
+          let from: BTreeSet<(String, u32)> = attributed.iter().map(|a| (a.source.clone(), a.line)).collect();
+          prop_assert_eq!(lines, from);
+      });
+  }
+
+  fn the_order_of_the_input_lines_does_not_matter() {
+      proptest!(|(files in world(), keys in prop::collection::vec(any::<u32>(), 400))| {
+          let (lcov, gens) = measured(&files, &[]);
+          let (lcov2, gens2) = measured(&files, &keys);
+          let a = measure(&lcov, &gens, "").expect("measured");
+          let b = measure(&lcov2, &gens2, "").expect("measured");
+          prop_assert_eq!(text(&a, Some(95)), text(&b, Some(95)));
+          prop_assert_eq!(id_vcov::render::lcov(&a), id_vcov::render::lcov(&b));
+      });
+  }
+"""
+
+test "property: the generated Rust marks the intended lines as test code"
+  the_rust_text_marks_the_intended_lines ()
+
+test "property: every-hit never counts more than any-hit"
+  every_hit_never_counts_more_than_any_hit ()
+
+test "property: every counted generated line is attributed exactly once"
+  every_counted_generated_line_is_attributed_exactly_once ()
+
+test "property: the order of the input lines does not matter"
+  the_order_of_the_input_lines_does_not_matter ()

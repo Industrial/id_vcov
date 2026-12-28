@@ -1,0 +1,92 @@
+-- The binary itself, run from this repository: output, formats, the gate's
+-- exit codes, coverage.toml, and every way it refuses.
+
+import std::path::{Path, PathBuf}
+import std::process::{Command, Output}
+
+const VCOV : &str = env! \-> "CARGO_BIN_EXE_id_vcov"
+
+root : PathBuf
+root = PathBuf::from (env! \-> "CARGO_MANIFEST_DIR")
+
+-- id_vcov with `args`, run in `dir`.
+vcov_in : &Path -> &[&str] -> Output
+vcov_in dir args =
+  mut c = Command::new VCOV
+  c.args args
+  c.current_dir dir
+  (c.output ()).expect "id_vcov runs"
+
+vcov : &[&str] -> Output
+vcov args = vcov_in (&root ()) args
+
+out : &Output -> String
+out o = (String::from_utf8_lossy (&o.stdout)).into_owned ()
+
+err : &Output -> String
+err o = (String::from_utf8_lossy (&o.stderr)).into_owned ()
+
+const VOOMKILLER : &str = "tests/fixtures/voomkiller/cov.lcov"
+
+test "report prints the golden table and exits 0"
+  o = vcov (&["report", "--lcov", VOOMKILLER])
+  assert_eq! \-> o.status.code () \-> Some 0
+  assert_eq! \-> out (&o) \-> (std::fs::read_to_string ((root ()).join "tests/golden/voomkiller.txt")).expect "the golden table"
+  assert_eq! \-> err (&o) \-> ""
+
+test "check: exit 1 under the minimum, 0 at or over it"
+  under = vcov (&["check", "--lcov", VOOMKILLER, "--min", "95"])
+  assert_eq! \-> under.status.code () \-> Some 1
+  assert! \-> (out (&under)).ends_with "minimum 95%: FAILED, 85.2% is below it\n"
+  over = vcov (&["check", "--lcov", VOOMKILLER, "--min", "85"])
+  assert_eq! \-> over.status.code () \-> Some 0
+  assert! \-> (out (&over)).ends_with "minimum 85%: met\n"
+
+test "lcov keyed by the .vlt paths, and JSON"
+  lcov = out (&vcov (&["report", "--lcov", VOOMKILLER, "--format", "lcov"]))
+  assert! \-> lcov.starts_with "SF:src/daemon.vlt\nDA:" \-> "{lcov}"
+  assert! \-> lcov.contains "SF:src/ports.vlt\n" && lcov.contains "\nDA:27,0\n"
+  json = out (&vcov (&["report", "--lcov", VOOMKILLER, "--format", "json"]))
+  assert! \-> json.contains "\"total\":{{\"lines\":122,\"covered\":104,\"partial\":2,\"percent\":85.2}}" \-> "{json}"
+
+test "check reads coverage.toml in the directory it runs in"
+  dir = (std::env::temp_dir ()).join (format! \-> "id_vcov-cli-{std::process::id ()}")
+  (std::fs::create_dir_all (&dir)).expect "a directory"
+  lcov = (std::fs::read_to_string ((root ()).join VOOMKILLER)).expect "the lcov"
+  here = (root ()).to_string_lossy ().into_owned ()
+  (std::fs::write (dir.join "cov.lcov") (lcov.replace "SF:tests/" (&"SF:{here}/tests/"))).expect "written"
+  (std::fs::write (dir.join "coverage.toml") "min = 85\n").expect "written"
+  met = vcov_in (&dir) (&["check", "--lcov", "cov.lcov"])
+  assert_eq! \-> met.status.code () \-> Some 0 \-> "{err (&met)}"
+  (std::fs::write (dir.join "coverage.toml") "min = 90\n").expect "written"
+  assert_eq! \-> (vcov_in (&dir) (&["check", "--lcov", "cov.lcov"])).status.code () \-> Some 1
+  (std::fs::remove_file (dir.join "coverage.toml")).expect "removed"
+  none = vcov_in (&dir) (&["check", "--lcov", "cov.lcov"])
+  assert_eq! \-> none.status.code () \-> Some 2
+  (std::fs::remove_dir_all (&dir)).ok ()
+
+test "nothing measured fails the gate"
+  o = vcov (&["check", "--lcov", "tests/fixtures/synthetic/empty.lcov", "--min", "0"])
+  assert_eq! \-> o.status.code () \-> Some 1
+  assert! \-> (out (&o)).ends_with "minimum 0%: FAILED, no lines were measured\n"
+
+test "refusals exit 2 and say why on stderr"
+  missing = vcov (&["report", "--lcov", "no-such.lcov"])
+  assert_eq! \-> missing.status.code () \-> Some 2
+  assert_eq! \-> err (&missing) \-> "id_vcov: cannot read no-such.lcov: no such file\n"
+  assert_eq! \-> out (&missing) \-> ""
+  directory = vcov (&["report", "--lcov", "tests"])
+  assert_eq! \-> directory.status.code () \-> Some 2
+  assert! \-> (err (&directory)).starts_with "id_vcov: cannot read tests: "
+  nothing = vcov (&[])
+  assert_eq! \-> nothing.status.code () \-> Some 2
+  assert! \-> (err (&nothing)).contains "usage: id_vcov report"
+
+test "help and version"
+  help = vcov (&["--help"])
+  assert_eq! \-> help.status.code () \-> Some 0
+  assert! \-> (out (&help)).starts_with "usage: id_vcov report --lcov FILE"
+  version = vcov (&["--version"])
+  number = env! \-> "CARGO_PKG_VERSION"
+  want = "id_vcov {number}\n"
+  assert_eq! \-> out (&version) \-> want
