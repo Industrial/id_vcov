@@ -42,7 +42,7 @@ vlt_total files =
 -- The table, against tests/golden/<name>.txt.
 golden : &str -> &[FileCov] -> ()
 golden name files =
-  got  = text files None
+  got  = text files None None
   path = at (&"tests/golden/{name}.txt")
   | (std::env::var_os "VCOV_BLESS").is_some () = (std::fs::write (&path) (&got)).expect "written"
   | _                                          = assert_eq! \-> got \-> (std::fs::read_to_string (&path)).unwrap_or_default ()

@@ -1,0 +1,203 @@
+-- A baseline: the `.vlt` lines an earlier run covered, from the JSON report it
+-- wrote (`--format json`), and the lines covered there that are not covered
+-- now. This is the "never reduce coverage" check: `check --baseline FILE`
+-- fails on any such line, whatever the share. Pure.
+--
+-- A line the baseline covered that is no longer counted now (its code is
+-- gone, or it became test code) is not lost: there is nothing left to cover.
+-- A baseline that names none of the files measured now is from somewhere
+-- else, and is refused rather than passed.
+
+import std::collections::{BTreeMap, BTreeSet}
+
+import crate::measure::{FileCov, covered}
+
+-- The covered lines of each file, by its row name.
+pub type Baseline = BTreeMap String (BTreeSet u32)
+
+-- A run held to a baseline: the baseline's file as given, and the lines it
+-- covered that are not covered now, by file. Passed when nothing is lost.
+@derive Debug Clone PartialEq Eq
+pub data Held
+  pub file String
+  pub lost (Vec (String, Vec u32))
+
+-- What the JSON reader needs to see: strings, whole numbers, punctuation, and
+-- the rest (other numbers, true, false, null) as `Other`.
+@derive Debug Clone PartialEq Eq
+data Token
+  = Str String
+  | Num u32
+  | Punct char
+  | Other
+
+-- A JSON string from just after its opening quote: the text, and where the
+-- next token starts.
+string : &[char] -> usize -> Result (String, usize) String
+string chars from =
+  mut out = String::new ()
+  mut i = from
+  loop
+    Some c = (chars.get i).copied () else return Err "the baseline has a string that does not end".to_string ()
+    i += 1
+    | c == '"'  = return Ok (out, i)
+    | c == '\\' =
+      Some e = (chars.get i).copied () else return Err "the baseline has a string that does not end".to_string ()
+      i += 1
+      | e == 'n' = out.push '\n'
+      | e == 't' = out.push '\t'
+      | e == 'r' = out.push '\r'
+      | e == 'b' = out.push '\x08'
+      | e == 'f' = out.push '\x0c'
+      | e == 'u' =
+        hex  = ((chars.get (i..(i + 4))).unwrap_or (&[])).iter ().collect () : String
+        code = (u32::from_str_radix (&hex) 16).ok ()
+        Some ch = code.and_then char::from_u32 else return Err "the baseline has a bad \\u escape: {hex}"
+        out.push ch
+        i += 4
+      | _        = out.push e
+    | _         = out.push c
+
+-- A number or a word (true, false, null): a whole number is `Num`.
+word : &[char] -> usize -> (Token, usize)
+word chars from =
+  mut i = from
+  loop
+    Some c = (chars.get i).copied () else break
+    | !(c.is_ascii_alphanumeric () || c == '.' || c == '-' || c == '+') = break
+    i += 1
+  text = ((chars.get (from..i)).unwrap_or (&[])).iter ().collect () : String
+  | text.parse () is Ok n = (Token::Num n, i)
+  | _                     = (Token::Other, i)
+
+tokens : &str -> Result (Vec Token) String
+tokens text =
+  chars = text.chars ().collect () : Vec char
+  mut out = Vec::new () : Vec Token
+  mut i = 0 : usize
+  loop
+    Some c = (chars.get i).copied () else break
+    | c.is_whitespace ()                                                = i += 1
+    | c == '{' || c == '}' || c == '[' || c == ']' || c == ':' || c == ',' =
+      out.push (Token::Punct c)
+      i += 1
+    | c == '"'                                                          =
+      (s, next) = (string (&chars) (i + 1))?
+      out.push (Token::Str s)
+      i := next
+    | c == '-' || c.is_ascii_alphanumeric ()                            =
+      (t, next) = word (&chars) i
+      out.push t
+      i := next
+    | _                                                                 = return Err "the baseline is not JSON: {c} at character {i}"
+  Ok out
+
+-- Whether the token at `at` is a `:`, so the string before it is a key.
+colon : &[Token] -> usize -> bool
+colon toks at = toks.get at == Some (&Token::Punct ':')
+
+-- A list of whole numbers from its `[`: the numbers, and where the next token starts.
+numbers : &[Token] -> usize -> Result (BTreeSet u32, usize) String
+numbers toks from =
+  bad = "the baseline's covered_lines is not a list of line numbers".to_string ()
+  | toks.get from != Some (&Token::Punct '[') = return Err bad
+  mut out = BTreeSet::new () : BTreeSet u32
+  mut i = from + 1
+  loop
+    t = toks.get i
+    i += 1
+    | t is Some (Token::Num n)       = out.extend ([*n])
+    | t == Some (&Token::Punct ',') = ()
+    | t == Some (&Token::Punct ']') = return Ok (out, i)
+    | _                              = return Err bad
+
+-- The covered lines of each file of a JSON report id_vcov wrote: the `path`
+-- and `covered_lines` of each file. A report without `covered_lines` (from
+-- id_vcov 0.1) is refused: it does not say which lines were covered.
+pub parse : &str -> Result Baseline String
+parse text =
+  toks = (tokens text)?
+  mut out = BTreeMap::new () : Baseline
+  mut path = None : Option String
+  mut files = false
+  mut i = 0 : usize
+  loop
+    Some t = toks.get i else break
+    key = colon (&toks) (i + 1)
+    | key && t == &Token::Str ("files".to_string ())         =
+      files := true
+      i += 2
+    | key && t == &Token::Str ("path".to_string ())          =
+      | path is Some p = return Err "the baseline has no covered_lines for {p}: write it with id_vcov 0.2 or later, --format json"
+      Some (Token::Str p) = toks.get (i + 2) else return Err "the baseline has a path that is not a string".to_string ()
+      path := Some (p.clone ())
+      i += 3
+    | key && t == &Token::Str ("covered_lines".to_string ()) =
+      Some p = path.take () else return Err "the baseline has covered_lines before the path of its file".to_string ()
+      (lines, next) = (numbers (&toks) (i + 2))?
+      out.insert p lines
+      i := next
+    | _                                                      = i += 1
+  | !files         = return Err "the baseline is not a JSON report of id_vcov: it has no files".to_string ()
+  | path is Some p = return Err "the baseline has no covered_lines for {p}: write it with id_vcov 0.2 or later, --format json"
+  Ok out
+
+-- The lines covered in the baseline and not covered now, by file, in order.
+-- Refused when the baseline names files and none of them is measured now.
+pub lost : &Baseline -> &[FileCov] -> Result (Vec (String, Vec u32)) String
+lost base files =
+  shared = (base.keys ().filter (\p -> files.iter ().any (\f -> &f.path == *p))).count ()
+  | !(base.is_empty ()) && shared == 0 = return Err "the baseline names none of the files measured now: it is from another repository, or from before a rename".to_string ()
+  mut out = Vec::new () : Vec (String, Vec u32)
+  mut it = base.iter ()
+  loop
+    Some (path, was) = it.next () else break
+    Some f = files.iter ().find (\f -> &f.path == path) else continue
+    gone = (was.iter ().copied ().filter (\at -> (f.lines.get at).is_some_and (\h -> !(covered h)))).collect () : Vec u32
+    | !(gone.is_empty ()) = out.push ((path.clone (), gone))
+  Ok out
+
+@cfg test
+import crate::measure::Hits
+
+@cfg test
+file : &str -> &[(u32, u64)] -> FileCov
+file path lines = FileCov {
+  path = path.to_string (),
+  hand = false,
+  lines = (lines.iter ().map (\(at, n) -> (*at, Hits { least = *n, most = *n }))).collect (),
+}
+
+@cfg test
+base : &[(&str, &[u32])] -> Baseline
+base rows = (rows.iter ().map (\(p, ls) -> (p.to_string (), ls.iter ().copied ().collect ()))).collect ()
+
+test "a JSON report's covered lines, file by file"
+  text = "{{\"files\":[{{\"path\":\"src/a.vlt\",\"kind\":\"vlt\",\"lines\":3,\"covered\":2,\"partial\":0,\"percent\":66.6,\"uncovered\":[3],\"partial_lines\":[],\"covered_lines\":[1,2]}},\n {{\"path\":\"src/\\\"q\\\\\\u0041\\n\\t\\r\\b\\f\\/.vlt\",\"covered_lines\":[]}}],\"total\":{{\"lines\":3}},\"min\":null,\"passed\":true,\"baseline\":null}}\n"
+  assert_eq! \-> parse text \-> Ok (base (&[("src/a.vlt", &[1, 2]), ("src/\"q\\A\n\t\r\x08\x0c/.vlt", &[])]))
+  assert_eq! \-> parse "{{\"files\":[]}}" \-> Ok (Baseline::new ())
+
+test "what is not a baseline is refused, and says why"
+  assert_eq! \-> parse "{{\"files\":[{{\"path\":\"src/a.vlt\",\"covered\":2}}]}}" \-> Err ("the baseline has no covered_lines for src/a.vlt: write it with id_vcov 0.2 or later, --format json".to_string ())
+  assert_eq! \-> parse "{{\"files\":[{{\"path\":\"a\"}},{{\"path\":\"b\",\"covered_lines\":[]}}]}}" \-> Err ("the baseline has no covered_lines for a: write it with id_vcov 0.2 or later, --format json".to_string ())
+  assert_eq! \-> parse "{{\"total\":{{}}}}" \-> Err ("the baseline is not a JSON report of id_vcov: it has no files".to_string ())
+  assert_eq! \-> parse "SF:src/a.vlt\nDA:1,1\n" \-> Err ("the baseline is not JSON: / at character 6".to_string ())
+  assert_eq! \-> parse "{{\"files\":[{{\"path\":\"a" \-> Err ("the baseline has a string that does not end".to_string ())
+  assert_eq! \-> parse "{{\"files\":[{{\"path\":\"a\\" \-> Err ("the baseline has a string that does not end".to_string ())
+  assert_eq! \-> parse "{{\"files\":[{{\"path\":\"\\uzzzz\"}}]}}" \-> Err ("the baseline has a bad \\u escape: zzzz".to_string ())
+  assert_eq! \-> parse "{{\"files\":[{{\"path\":1}}]}}" \-> Err ("the baseline has a path that is not a string".to_string ())
+  assert_eq! \-> parse "{{\"files\":[{{\"covered_lines\":[1]}}]}}" \-> Err ("the baseline has covered_lines before the path of its file".to_string ())
+  assert_eq! \-> parse "{{\"files\":[{{\"path\":\"a\",\"covered_lines\":[1.5]}}]}}" \-> Err ("the baseline's covered_lines is not a list of line numbers".to_string ())
+  assert_eq! \-> parse "{{\"files\":[{{\"path\":\"a\",\"covered_lines\":3}}]}}" \-> Err ("the baseline's covered_lines is not a list of line numbers".to_string ())
+
+test "lost: covered in the baseline and uncovered now; gone lines are not lost"
+  now = [file "src/a.vlt" (&[(1, 1), (2, 0), (3, 0)]), file "src/b.vlt" (&[(1, 1)])].to_vec ()
+  was = base (&[("src/a.vlt", &[1, 2, 3, 9]), ("src/b.vlt", &[1]), ("src/gone.vlt", &[4])])
+  assert_eq! \-> lost (&was) (&now) \-> Ok ([("src/a.vlt".to_string (), [2, 3].to_vec ())].to_vec ())
+  assert_eq! \-> lost (&base (&[("src/a.vlt", &[1])])) (&now) \-> Ok (Vec::new ())
+  assert_eq! \-> lost (&Baseline::new ()) (&now) \-> Ok (Vec::new ())
+
+test "a baseline from another repository is refused"
+  now = [file "src/a.vlt" (&[(1, 1)])].to_vec ()
+  assert! \-> (lost (&base (&[("src/other.vlt", &[1])])) (&now)).is_err ()
+  assert! \-> (lost (&base (&[("src/other.vlt", &[1])])) (&[])).is_err ()

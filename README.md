@@ -11,8 +11,11 @@ generated Rust. id_vcov reads its lcov and puts each measured line back on the
 
 - test code and lines only the compiler wrote are dropped. Test code is every
   `#[cfg(test)]` item (Voltaic's `test` blocks among them) and every `.vlt` file
-  under `tests/` (its map path, relative to its package, starts with `tests/`):
-  the integration tests. What counts is the rest, in practice `src/`;
+  under a test root: its map path, relative to its package, starts with
+  `tests/` (integration tests), `spec/` (id_vbdd specs, `spec/unit/<m>.vlt`
+  included in src module `<m>`) or `changes/` (id_vbdd change trees). Only the
+  top of the package counts: `src/spec/a.vlt` is product code. What counts is
+  the rest, in practice `src/`;
 - a `.vlt` line is covered only when **every** generated line behind it ran.
   Voltaic folds a guard ladder's arms onto one line
   ([voltaic#734](https://github.com/Industrial/voltaic/issues/734)), so a line
@@ -58,6 +61,17 @@ total                                            122      104        2    85.2
   `min = N` in `./coverage.toml`, the only thing that file may hold.
 - `--format json` for programs, `--format lcov` for lcov keyed by `.vlt` paths
   (CI annotations); a partial line has count 0 there.
+- `--baseline FILE` holds the run to an earlier `--format json` report (each
+  file's `covered_lines`): `check` also exits 1 when a line covered there is not
+  covered now, and names each one as `path:line`, whatever the share. A line
+  that is no longer counted (its code is gone) is not lost. A baseline that
+  names none of the files measured now (another repository's) is refused, and
+  so is one without `covered_lines` (written by id_vcov 0.1): exit 2.
+
+  ```sh
+  id_vcov report --lcov target/cov.lcov --format json > before.json   # on main
+  id_vcov check  --lcov target/cov.lcov --baseline before.json        # on the branch
+  ```
 - Exit 2 when it cannot measure: a missing or malformed file, a stale map. An lcov
   that measured nothing fails `check`.
 

@@ -174,7 +174,7 @@ rust """
           let (lcov2, gens2) = measured(&files, &keys);
           let a = measure(&lcov, &gens, "").expect("measured");
           let b = measure(&lcov2, &gens2, "").expect("measured");
-          prop_assert_eq!(text(&a, Some(95)), text(&b, Some(95)));
+          prop_assert_eq!(text(&a, Some(95), None), text(&b, Some(95), None));
           prop_assert_eq!(id_vcov::render::lcov(&a), id_vcov::render::lcov(&b));
       });
   }

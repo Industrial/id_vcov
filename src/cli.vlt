@@ -1,6 +1,6 @@
 -- The command line and `coverage.toml`, read without touching anything.
 
-pub const USAGE : &str = "usage: id_vcov report --lcov FILE [--min N] [--format text|json|lcov]\n       id_vcov check  --lcov FILE [--min N] [--format text|json|lcov]\n\n  report  line coverage of the .vlt source (and the hand-written Rust) from llvm-cov's lcov\n  check   the same, and exit 1 when the covered share is under the minimum:\n          --min N, else `min = N` in ./coverage.toml\n\n  A .vlt line is covered when every generated line behind it ran. Nothing can be excluded.\n  id_vcov --version | --help"
+pub const USAGE : &str = "usage: id_vcov report --lcov FILE [--min N] [--baseline JSON] [--format text|json|lcov]\n       id_vcov check  --lcov FILE [--min N] [--baseline JSON] [--format text|json|lcov]\n\n  report  line coverage of the .vlt source (and the hand-written Rust) from llvm-cov's lcov\n  check   the same, and exit 1 when the covered share is under the minimum:\n          --min N, else `min = N` in ./coverage.toml\n  --baseline JSON  an earlier `--format json` report: check also exits 1 when a line\n          covered there is not covered now, and names each one\n\n  A .vlt line is covered when every generated line behind it ran. Test code (cfg(test),\n  and .vlt files under tests/, spec/ and changes/) is not counted. Nothing can be excluded.\n  id_vcov --version | --help"
 
 @derive Debug Clone Copy PartialEq Eq
 pub data Format
@@ -17,8 +17,9 @@ pub data Mode
 pub data Options
   pub mode   Mode
   pub lcov   String
-  pub min    (Option u32)
-  pub format Format
+  pub min      (Option u32)
+  pub format   Format
+  pub baseline (Option String)
 
 @derive Debug Clone PartialEq Eq
 pub data Command
@@ -54,6 +55,7 @@ parse_args args =
   mut lcov   = None : Option String
   mut min    = None : Option u32
   mut format = Format::Text
+  mut baseline = None : Option String
   mut it = args.iter ().skip 1
   loop
     Some flag = it.next () else break
@@ -65,6 +67,7 @@ parse_args args =
     | flag == "--format" =
       Some f = format_named value else return Err "--format is text, json or lcov, not {value}"
       format := f
+    | flag == "--baseline" = baseline := Some (value.clone ())
     | _                  = return Err "no option named {flag}"
   Some file = lcov else return Err "--lcov FILE is needed: the lcov that cargo llvm-cov wrote".to_string ()
   Ok (Command::Run (Options {
@@ -72,6 +75,7 @@ parse_args args =
     lcov = file,
     min,
     format,
+    baseline,
   }))
 
 -- `coverage.toml`: `min = N` and nothing else (comments and blank lines aside).
@@ -101,6 +105,7 @@ run mode lcov min format = Command::Run (Options {
   lcov = lcov.to_string (),
   min,
   format,
+  baseline = None,
 })
 
 test "report and check, with their options"
@@ -108,6 +113,18 @@ test "report and check, with their options"
   assert_eq! \-> parse_args (&words (&["check", "--min", "95", "--lcov", "c.lcov", "--format", "json"])) \-> Ok (run Mode::Check "c.lcov" (Some 95) Format::Json)
   assert_eq! \-> parse_args (&words (&["check", "--lcov", "c.lcov", "--format", "lcov", "--format", "text"])) \-> Ok (run Mode::Check "c.lcov" None Format::Text)
   assert_eq! \-> parse_args (&words (&["report", "--lcov", "c.lcov", "--format", "lcov"])) \-> Ok (run Mode::Report "c.lcov" None Format::Lcov)
+
+test "--baseline names a JSON report to hold the run to"
+  got = parse_args (&words (&["check", "--lcov", "c.lcov", "--baseline", "b.json"]))
+  want = Options {
+    mode = Mode::Check,
+    lcov = "c.lcov".to_string (),
+    min = None,
+    format = Format::Text,
+    baseline = Some ("b.json".to_string ()),
+  }
+  assert_eq! \-> got \-> Ok (Command::Run want)
+  assert_eq! \-> parse_args (&words (&["check", "--lcov", "c.lcov", "--baseline"])) \-> Err ("--baseline needs a value".to_string ())
 
 test "help and version"
   assert_eq! \-> parse_args (&words (&["--help"])) \-> Ok Command::Help

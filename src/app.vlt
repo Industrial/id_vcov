@@ -8,6 +8,7 @@ import std::collections::BTreeMap
 
 import id_effect::{Effect, Need, Never, fail, need, succeed}
 
+import crate::baseline::{Baseline, Held, lost}
 import crate::cli::{Command, Format, Mode, Options, USAGE, parse_args, parse_config}
 import crate::lcov::Lcov
 import crate::measure::{FileCov, Generated, generated, measure, meets, total}
@@ -95,18 +96,22 @@ sources maps generated_rust =
     out.insert sf g
   Ok out
 
--- What to print and how to exit, from what was measured.
-pub outcome : &Options -> &[FileCov] -> Option u32 -> Outcome
-outcome o files min =
+-- What to print and how to exit, from what was measured and, with
+-- `--baseline`, what it lost against the baseline.
+pub outcome : &Options -> &[FileCov] -> Option u32 -> Option Held -> Outcome
+outcome o files min held =
   t      = total files
   output =
-    | o.format == Format::Json = crate::render::json files min
+    | o.format == Format::Json = crate::render::json files min (held.as_ref ())
     | o.format == Format::Lcov = crate::render::lcov files
-    | _                        = crate::render::text files min
-  failed = o.mode == Mode::Check && min.is_some_and (\m -> !(meets (&t) m))
+    | _                        = crate::render::text files min (held.as_ref ())
+  under  = min.is_some_and (\m -> !(meets (&t) m))
+  lost   = held.as_ref ().is_some_and (\h -> !(h.lost.is_empty ()))
+  failed = o.mode == Mode::Check && (under || lost)
+  said   = (min.map (\m -> crate::render::verdict (&t) m + "\n")).unwrap_or_default () + &((held.as_ref ().map crate::render::held_text).unwrap_or_default ())
   note   =
-    | o.mode == Mode::Check && o.format == Format::Lcov = min.map (\m -> crate::render::verdict (&t) m + "\n")
-    | _                                                 = None
+    | o.mode == Mode::Check && o.format == Format::Lcov && !(said.is_empty ()) = Some said
+    | _                                                                        = None
   code   =
     | failed = 1
     | _      = 0
@@ -116,38 +121,71 @@ outcome o files min =
     code,
   }
 
--- The lcov and the minimum, from the lcov's text and coverage.toml's, as read.
-pub inputs : &Options -> Option String -> Option String -> Result (Lcov, Option u32) Problem
-inputs o lcov_text config =
+-- The baseline `--baseline` names, from its text as read; None without the flag.
+pub baseline_of : &Options -> Option String -> Result (Option Baseline) Problem
+baseline_of o text =
+  Some path = o.baseline.clone () else return Ok None
+  Some json = text else return Err (Problem::Unreadable path ("no such file".to_string ()))
+  | crate::baseline::parse (&json) is Ok b  = Ok (Some b)
+  | crate::baseline::parse (&json) is Err e = Err (Problem::Malformed "{path}: {e}")
+
+-- What was read before the maps: the lcov, the minimum and the baseline.
+pub data Given
+  pub lcov     Lcov
+  pub min      (Option u32)
+  pub baseline (Option Baseline)
+
+-- The lcov, the minimum and the baseline, from the lcov's text, coverage.toml's
+-- and the baseline's, as read.
+pub inputs : &Options -> Option String -> Option String -> Option String -> Result Given Problem
+inputs o lcov_text config base_text =
   Some text = lcov_text else return Err (Problem::Unreadable (o.lcov.clone ()) ("no such file".to_string ()))
-  lcov = (malformed (crate::lcov::parse (&text)))?
-  min  = (minimum o config)?
-  Ok (lcov, min)
+  lcov     = (malformed (crate::lcov::parse (&text)))?
+  min      = (minimum o config)?
+  baseline = (baseline_of o base_text)?
+  Ok (Given {
+    lcov,
+    min,
+    baseline,
+  })
+
+-- The baseline held against what was measured now.
+pub held : &Options -> Option Baseline -> &[FileCov] -> Result (Option Held) Problem
+held o base files =
+  Some b = base else return Ok None
+  file = o.baseline.clone ().unwrap_or_default ()
+  gone = ((lost (&b) files).map_err (\e -> Problem::Malformed "{file}: {e}"))?
+  Ok (Some (Held {
+    file,
+    lost = gone,
+  }))
 
 -- The outcome, once the maps and the generated Rust are read.
-pub settle : &Options -> &str -> &Lcov -> Option u32 -> Vec (String, String) -> Vec (Option String) -> Result Outcome Problem
-settle o cwd lcov min maps generated_rust =
+pub settle : &Options -> &str -> Given -> Vec (String, String) -> Vec (Option String) -> Result Outcome Problem
+settle o cwd r maps generated_rust =
   g     = (sources maps generated_rust)?
-  files = (malformed (measure lcov (&g) cwd))?
-  Ok (outcome o (&files) min)
+  files = (malformed (measure (&r.lcov) (&g) cwd))?
+  h     = (held o r.baseline (&files))?
+  Ok (outcome o (&files) r.min h)
 
 -- The maps read: read the generated Rust of each mapped file, then finish.
-with_maps : Options -> String -> Lcov -> Option u32 -> Vec (Option String) -> Effect () Problem VcovEnv
-with_maps o cwd lcov min maps =
-  found = mapped (&lcov) maps
+with_maps : Options -> String -> Given -> Vec (Option String) -> Effect () Problem VcovEnv
+with_maps o cwd r maps =
+  found = mapped (&r.lcov) maps
   paths = (found.iter ().map (\(sf, _) -> sf.clone ())).collect () : Vec String
-  (read paths).flat_map (move \texts -> (lift (settle (&o) (&cwd) (&lcov) min found texts)).flat_map finish)
+  (read paths).flat_map (move \texts -> (lift (settle (&o) (&cwd) r found texts)).flat_map finish)
 
--- The lcov and coverage.toml read: parse them, then read the maps.
+-- The lcov, coverage.toml and the baseline read: parse them, then read the maps.
 with_lcov : Options -> String -> Vec (Option String) -> Effect () Problem VcovEnv
 with_lcov o cwd texts =
   mut it = texts.into_iter ()
   lcov_text = (it.next ()).flatten ()
   config    = (it.next ()).flatten ()
-  | inputs (&o) lcov_text config is Err e          = fail e
-  | inputs (&o) lcov_text config is Ok (lcov, min) =
-    paths = (lcov.keys ().map (\sf -> sf.clone () + ".map")).collect () : Vec String
-    (read paths).flat_map (move \maps -> with_maps o cwd lcov min maps)
+  base_text = (it.next ()).flatten ()
+  | inputs (&o) lcov_text config base_text is Err e = fail e
+  | inputs (&o) lcov_text config base_text is Ok r  =
+    paths = (r.lcov.keys ().map (\sf -> sf.clone () + ".map")).collect () : Vec String
+    (read paths).flat_map (move \maps -> with_maps o cwd r maps)
 
 run : Invocation -> Effect () Problem VcovEnv
 run inv =
@@ -165,7 +203,9 @@ run inv =
   })
   | command is Ok (Command::Run o)      =
     cwd = inv.cwd.clone ()
-    (read ([o.lcov.clone (), CONFIG.to_string ()].to_vec ())).flat_map (move \texts -> with_lcov o cwd texts)
+    mut paths = [o.lcov.clone (), CONFIG.to_string ()].to_vec ()
+    paths.extend (o.baseline.clone ())
+    (read paths).flat_map (move \texts -> with_lcov o cwd texts)
 
 -- Said on stderr, and exit 2.
 complain : Problem -> Effect () Never VcovEnv
@@ -362,6 +402,50 @@ test "what cannot be read or understood exits 2, never 0"
     r = ran files unreadable (&["report", "--lcov", "c.lcov"])
     assert_eq! \-> (r.err.as_str (), r.code) \-> (*said, Some 2)
     assert_eq! \-> r.out \-> ""
+
+-- What `report --format json` printed for the inputs above: line 1 covered.
+@cfg test
+json_now : String
+json_now = (ran (&inputs_with (&[])) (&[]) (&["report", "--lcov", "c.lcov", "--format", "json"])).out
+
+test "a spec/ or changes/ file in the lcov counts no line: it is test code"
+  spec_map = "voltaic-map 2 spec/unit/a.vlt\n1 1 1 1\n2 2 1 1\n"
+  more     = "SF:/t/s.rs\nDA:1,0\nDA:2,0\nend_of_record\nSF:/t/c.rs\nDA:1,0\nend_of_record\n"
+  lcov     = LCOV.to_string () + more
+  r = ran (&[("c.lcov", lcov.as_str ()), ("/t/a.rs.map", MAP), ("/t/a.rs", RUST), ("/t/s.rs.map", spec_map), ("/t/s.rs", "a\nb\n"), ("/t/c.rs.map", "voltaic-map 2 changes/c.vlt\n1 1 1 1\n"), ("/t/c.rs", "a\n")]) (&[]) (&["report", "--lcov", "c.lcov"])
+  assert_eq! \-> r.code \-> Some 0 \-> "{r.err}"
+  assert! \-> !(r.out.contains "spec/") && !(r.out.contains "changes/") \-> "{r.out}"
+  assert! \-> r.out.contains "\ntotal                    3        2        0    66.6\n" \-> "{r.out}"
+
+test "--baseline: a line covered there and not now fails check, named; nothing lost passes"
+  json = (json_now ()).leak () : &'static str
+  assert! \-> json.contains "\"covered_lines\":[1]" \-> "{json}"
+  same = ran (&inputs_with (&[("b.json", json)])) (&[]) (&["check", "--lcov", "c.lcov", "--min", "50", "--baseline", "b.json"])
+  assert_eq! \-> same.code \-> Some 0 \-> "{same.err}"
+  assert! \-> same.out.ends_with "minimum 50%: met\nbaseline b.json: met, every line it covered is covered\n" \-> "{same.out}"
+  more = (json.replace "\"covered_lines\":[1]" "\"covered_lines\":[1,2]").leak () : &'static str
+  lost = ran (&inputs_with (&[("b.json", more)])) (&[]) (&["check", "--lcov", "c.lcov", "--min", "50", "--baseline", "b.json"])
+  assert_eq! \-> lost.code \-> Some 1
+  assert! \-> lost.out.ends_with "minimum 50%: met\nbaseline b.json: FAILED, 1 line it covered not covered now:\n  src/a.vlt:2\n" \-> "{lost.out}"
+  report = ran (&inputs_with (&[("b.json", more)])) (&[]) (&["report", "--lcov", "c.lcov", "--baseline", "b.json"])
+  assert_eq! \-> report.code \-> Some 0
+  assert! \-> report.out.contains "  src/a.vlt:2\n"
+  in_json = ran (&inputs_with (&[("b.json", more)])) (&[]) (&["check", "--lcov", "c.lcov", "--min", "50", "--baseline", "b.json", "--format", "json"])
+  assert_eq! \-> in_json.code \-> Some 1
+  assert! \-> in_json.out.ends_with "\"baseline\":{{\"file\":\"b.json\",\"passed\":false,\"lost\":[{{\"path\":\"src/a.vlt\",\"lines\":[2]}}]}}}}\n" \-> "{in_json.out}"
+  in_lcov = ran (&inputs_with (&[("b.json", more)])) (&[]) (&["check", "--lcov", "c.lcov", "--baseline", "b.json", "--format", "lcov"])
+  assert_eq! \-> in_lcov.code \-> Some 2
+  in_lcov = ran (&inputs_with (&[("b.json", more), ("coverage.toml", "min = 50\n")])) (&[]) (&["check", "--lcov", "c.lcov", "--baseline", "b.json", "--format", "lcov"])
+  assert_eq! \-> (in_lcov.code, in_lcov.err) \-> (Some 1, "minimum 50%: met\nbaseline b.json: FAILED, 1 line it covered not covered now:\n  src/a.vlt:2\n".to_string ())
+
+test "--baseline refuses another repository's report, a missing one and one that is not a report"
+  other = ran (&inputs_with (&[("b.json", "{{\"files\":[{{\"path\":\"src/elsewhere.vlt\",\"covered_lines\":[1]}}]}}")])) (&[]) (&["check", "--lcov", "c.lcov", "--min", "0", "--baseline", "b.json"])
+  assert_eq! \-> (other.code, other.err) \-> (Some 2, "id_vcov: b.json: the baseline names none of the files measured now: it is from another repository, or from before a rename\n".to_string ())
+  assert_eq! \-> other.out \-> ""
+  missing = ran (&inputs_with (&[])) (&[]) (&["check", "--lcov", "c.lcov", "--min", "0", "--baseline", "b.json"])
+  assert_eq! \-> (missing.code, missing.err) \-> (Some 2, "id_vcov: cannot read b.json: no such file\n".to_string ())
+  old = ran (&inputs_with (&[("b.json", "{{\"files\":[{{\"path\":\"src/a.vlt\",\"covered\":1}}]}}")])) (&[]) (&["check", "--lcov", "c.lcov", "--min", "0", "--baseline", "b.json"])
+  assert_eq! \-> (old.code, old.err) \-> (Some 2, "id_vcov: b.json: the baseline has no covered_lines for src/a.vlt: write it with id_vcov 0.2 or later, --format json\n".to_string ())
 
 test "an empty lcov measures nothing, and check fails on it"
   r = ran (&[("c.lcov", "")]) (&[]) (&["check", "--lcov", "c.lcov", "--min", "0"])
