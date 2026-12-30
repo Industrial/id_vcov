@@ -1,7 +1,8 @@
 -- What id_vcov prints: a table for people, JSON for programs, and lcov keyed
 -- by the `.vlt` paths for CI annotations.
 
-import crate::measure::{FileCov, Summary, meets, partial, summary, tenths, total, uncovered}
+import crate::baseline::Held
+import crate::measure::{FileCov, Summary, covered, meets, partial, summary, tenths, total, uncovered}
 
 -- `tenths` as a percentage with one decimal, or `-` for nothing measured.
 percent : &Summary -> String
@@ -43,6 +44,25 @@ verdict s min =
   | meets s min   = "minimum {min}%: met"
   | _             = "minimum {min}%: FAILED, {percent s}% is below it"
 
+-- What `--baseline` says, under the verdict: met, or each line the baseline
+-- covered that is not covered now, as `path:line`.
+pub held_text : &Held -> String
+held_text h =
+  count = (h.lost.iter ().map (\(_, ls) -> ls.len ())).sum () : usize
+  | count == 0 = return "baseline {h.file}: met, every line it covered is covered\n"
+  noun =
+    | count == 1 = "line"
+    | _          = "lines"
+  mut out = "baseline {h.file}: FAILED, {count} {noun} it covered not covered now:\n"
+  mut it = h.lost.iter ()
+  loop
+    Some (path, lines) = it.next () else break
+    mut each = lines.iter ()
+    loop
+      Some at = each.next () else break
+      out.push_str (&"  {path}:{at}\n")
+  out
+
 shown : &FileCov -> String
 shown f =
   | f.hand = "{f.path} (rust)"
@@ -57,8 +77,8 @@ row name width lines hit half share missed =
 counted : &str -> usize -> &Summary -> &str -> String
 counted name width s missed = row name width (&s.lines.to_string ()) (&s.covered.to_string ()) (&s.partial.to_string ()) (&percent s) missed
 
-pub text : &[FileCov] -> Option u32 -> String
-text files min =
+pub text : &[FileCov] -> Option u32 -> Option (&Held) -> String
+text files min held =
   names   = (files.iter ().map shown).collect () : Vec String
   longest = ((names.iter ().map (\n -> n.chars ().count ())).max ()).unwrap_or 0
   width   = longest.max 5
@@ -75,6 +95,8 @@ text files min =
   | t.partial > 0 = out.push_str "~ partial: some of the generated lines of it ran, not all; not covered\n"
 
   | min is Some m = out.push_str (&"{verdict (&t) m}\n")
+
+  | held is Some h = out.push_str (&held_text h)
   out
 
 -- A JSON string literal.
@@ -103,23 +125,32 @@ json_percent s =
 counts : &Summary -> String
 counts s = "\"lines\":{s.lines},\"covered\":{s.covered},\"partial\":{s.partial},\"percent\":{json_percent s}"
 
-pub json : &[FileCov] -> Option u32 -> String
-json files min =
+-- `"baseline":` and what `--baseline` found, or null without one.
+held_json : Option (&Held) -> String
+held_json held =
+  Some h = held else return "null".to_string ()
+  lost = ((h.lost.iter ().map (\(path, lines) -> "{{\"path\":{quoted path},\"lines\":[{numbers lines}]}}")).collect () : Vec String).join ","
+  "{{\"file\":{quoted (&h.file)},\"passed\":{h.lost.is_empty ()},\"lost\":[{lost}]}}"
+
+-- The JSON report. Each file's `covered_lines` is what `--baseline` reads back.
+pub json : &[FileCov] -> Option u32 -> Option (&Held) -> String
+json files min held =
   mut rows = Vec::new () : Vec String
   mut it = files.iter ()
   loop
     Some f = it.next () else break
     missed = uncovered f
     halves = ((missed.iter ().filter (\at -> partial (&f.lines[*at]))).copied ()).collect () : Vec u32
+    hit    = ((f.lines.iter ().filter (\(_, h) -> covered h)).map (\(at, _) -> *at)).collect () : Vec u32
     kind   =
       | f.hand = "rust"
       | _      = "vlt"
-    rows.push "{{\"path\":{quoted (&f.path)},\"kind\":\"{kind}\",{counts (&summary f)},\"uncovered\":[{numbers (&missed)}],\"partial_lines\":[{numbers (&halves)}]}}"
+    rows.push "{{\"path\":{quoted (&f.path)},\"kind\":\"{kind}\",{counts (&summary f)},\"uncovered\":[{numbers (&missed)}],\"partial_lines\":[{numbers (&halves)}],\"covered_lines\":[{numbers (&hit)}]}}"
   t = total files
   gate =
     | min is Some m = "\"min\":{m},\"passed\":{meets (&t) m}"
     | _             = "\"min\":null,\"passed\":null".to_string ()
-  "{{\"files\":[{rows.join ","}],\"total\":{{{counts (&t)}}},{gate}}}\n"
+  "{{\"files\":[{rows.join ","}],\"total\":{{{counts (&t)}}},{gate},\"baseline\":{held_json held}}}\n"
 
 -- lcov keyed by the `.vlt` path (and the hand-written Rust by its path). A
 -- line's count is the least count behind it, so a partial line reads 0.
@@ -170,21 +201,34 @@ test "uncovered lines as ranges, partial ones on their own"
   assert_eq! \-> ranges (&file "x" false (&[(1, 1, 1)])) \-> ""
 
 test "the table, the total, the legend and the verdict"
-  got = text (&sample ()) (Some 95)
+  got = text (&sample ()) (Some 95) None
   want = "file                 lines  covered  partial       %  uncovered\nsrc/a.vlt                7        1        1    14.2  2-4 6~ 7 9\nsrc/main.rs (rust)       1        0        0     0.0  3\ntotal                    8        1        1    12.5\n~ partial: some of the generated lines of it ran, not all; not covered\nminimum 95%: FAILED, 12.5% is below it\n"
   assert_eq! \-> got \-> want
 
 test "the verdict: met, below, and nothing measured"
   all = [file "src/a.vlt" false (&[(1, 1, 1)])].to_vec ()
-  assert! \-> (text (&all) (Some 100)).ends_with "minimum 100%: met\n"
-  assert! \-> !((text (&all) None).contains "minimum")
-  assert_eq! \-> text (&[]) (Some 0) \-> "file    lines  covered  partial       %  uncovered\ntotal       0        0        0       -\nminimum 0%: FAILED, no lines were measured\n"
+  assert! \-> (text (&all) (Some 100) None).ends_with "minimum 100%: met\n"
+  assert! \-> !((text (&all) None None).contains "minimum")
+  assert_eq! \-> text (&[]) (Some 0) None \-> "file    lines  covered  partial       %  uncovered\ntotal       0        0        0       -\nminimum 0%: FAILED, no lines were measured\n"
+
+test "the baseline under the verdict: met, or each lost line by path:line"
+  all  = [file "src/a.vlt" false (&[(1, 1, 1)])].to_vec ()
+  met  = Held { file = "b.json".to_string (), lost = Vec::new () }
+  assert! \-> (text (&all) (Some 100) (Some (&met))).ends_with "minimum 100%: met\nbaseline b.json: met, every line it covered is covered\n"
+  one  = Held { file = "b.json".to_string (), lost = [("src/a.vlt".to_string (), [2].to_vec ())].to_vec () }
+  assert_eq! \-> held_text (&one) \-> "baseline b.json: FAILED, 1 line it covered not covered now:\n  src/a.vlt:2\n"
+  many = Held { file = "old.json".to_string (), lost = [("src/a.vlt".to_string (), [2, 7].to_vec ()), ("src/b.vlt".to_string (), [1].to_vec ())].to_vec () }
+  assert_eq! \-> held_text (&many) \-> "baseline old.json: FAILED, 3 lines it covered not covered now:\n  src/a.vlt:2\n  src/a.vlt:7\n  src/b.vlt:1\n"
+  assert! \-> (json (&all) None (Some (&many))).ends_with ",\"baseline\":{{\"file\":\"old.json\",\"passed\":false,\"lost\":[{{\"path\":\"src/a.vlt\",\"lines\":[2,7]}},{{\"path\":\"src/b.vlt\",\"lines\":[1]}}]}}}}\n"
+  assert! \-> (json (&all) None (Some (&met))).ends_with ",\"baseline\":{{\"file\":\"b.json\",\"passed\":true,\"lost\":[]}}}}\n"
 
 test "JSON: every file, the total and the gate"
-  got = json (&sample ()) (Some 95)
-  want = "{{\"files\":[{{\"path\":\"src/a.vlt\",\"kind\":\"vlt\",\"lines\":7,\"covered\":1,\"partial\":1,\"percent\":14.2,\"uncovered\":[2,3,4,6,7,9],\"partial_lines\":[6]}},{{\"path\":\"src/main.rs\",\"kind\":\"rust\",\"lines\":1,\"covered\":0,\"partial\":0,\"percent\":0.0,\"uncovered\":[3],\"partial_lines\":[]}}],\"total\":{{\"lines\":8,\"covered\":1,\"partial\":1,\"percent\":12.5}},\"min\":95,\"passed\":false}}\n"
+  got = json (&sample ()) (Some 95) None
+  want = "{{\"files\":[{{\"path\":\"src/a.vlt\",\"kind\":\"vlt\",\"lines\":7,\"covered\":1,\"partial\":1,\"percent\":14.2,\"uncovered\":[2,3,4,6,7,9],\"partial_lines\":[6],\"covered_lines\":[1]}},{{\"path\":\"src/main.rs\",\"kind\":\"rust\",\"lines\":1,\"covered\":0,\"partial\":0,\"percent\":0.0,\"uncovered\":[3],\"partial_lines\":[],\"covered_lines\":[]}}],\"total\":{{\"lines\":8,\"covered\":1,\"partial\":1,\"percent\":12.5}},\"min\":95,\"passed\":false,\"baseline\":null}}\n"
   assert_eq! \-> got \-> want
-  assert_eq! \-> json (&[]) None \-> "{{\"files\":[],\"total\":{{\"lines\":0,\"covered\":0,\"partial\":0,\"percent\":null}},\"min\":null,\"passed\":null}}\n"
+  assert_eq! \-> json (&[]) None None \-> "{{\"files\":[],\"total\":{{\"lines\":0,\"covered\":0,\"partial\":0,\"percent\":null}},\"min\":null,\"passed\":null,\"baseline\":null}}\n"
+  back = (crate::baseline::parse (&got)).expect "a baseline"
+  assert_eq! \-> back.get "src/a.vlt" \-> Some (&[1].into_iter ().collect ())
 
 test "JSON strings are escaped"
   assert_eq! \-> quoted "a\"b\\c\nd\x01" \-> "\"a\\\"b\\\\c\\nd\\u0001\""

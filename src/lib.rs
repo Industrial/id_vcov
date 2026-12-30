@@ -5,6 +5,7 @@
 //! - `src/sourcemap.vlt`: reading Voltaic's `.rs.map` sidecars (pure).
 //! - `src/scan.vlt`: which generated lines are test code (pure).
 //! - `src/measure.vlt`: generated line counts onto `.vlt` lines, and the arithmetic (pure).
+//! - `src/baseline.vlt`: reading a baseline JSON report, and the covered lines lost against it (pure).
 //! - `src/render.vlt`: the table, JSON and lcov (pure).
 //! - `src/cli.vlt`: the command line and `coverage.toml` (pure).
 //! - `src/ports.vlt`: the capabilities: files, stdout, stderr, the exit status.
@@ -37,5 +38,5 @@ macro_rules! voltaic {
 }
 
 voltaic!(
-    lcov, sourcemap, scan, measure, render, cli, ports, app, live
+    lcov, sourcemap, scan, measure, baseline, render, cli, ports, app, live
 );

@@ -12,7 +12,8 @@ tools kept on each other's latest releases by
 | `src/lcov.vlt` | Pure: reading lcov's `SF:` and `DA:` lines |
 | `src/sourcemap.vlt` | Pure: reading Voltaic's `.rs.map` (versions 1 and 2) |
 | `src/scan.vlt` | Pure: which lines of a generated `.rs` are `#[cfg(test)]` items |
-| `src/measure.vlt` | Pure: generated counts onto `.vlt` lines, the every-hit rule, the arithmetic and the gate |
+| `src/measure.vlt` | Pure: generated counts onto `.vlt` lines, the test roots, the every-hit rule, the arithmetic and the gate |
+| `src/baseline.vlt` | Pure: reading a `--format json` report back as a baseline, and the covered lines lost against it |
 | `src/render.vlt` | Pure: the table, JSON and lcov |
 | `src/cli.vlt` | Pure: the command line and `coverage.toml` |
 | `src/ports.vlt` | The capabilities: files, stdout, stderr, the exit status |
@@ -47,8 +48,13 @@ VCOV_BLESS=1 devenv shell -- cargo test    # rewrite tests/golden; read the diff
   in-memory implementation, not an exception.
 - Test code does not count (owner decision D1): every `#[cfg(test)]` item, and
   every `.vlt` file whose map path (relative to its package) starts with
-  `tests/`. That is the definition of test code, fixed in `measure.vlt`, not a
-  setting; do not make it configurable or widen it into a path filter.
+  `tests/`, `spec/` or `changes/` (`test_root` in `measure.vlt`; the id_vbdd
+  spec and change trees were added in 0.2.0). That is the definition of test
+  code, fixed in `measure.vlt`, not a setting; do not make it configurable or
+  widen it into a path filter.
+- `--baseline` compares line by line: a line covered in the baseline and
+  counted but not covered now fails `check`. It is the "never reduce coverage"
+  proof, not an exclusion, and the JSON report's `covered_lines` is its format.
 - In a workspace, one map path from two packages is one row per package
   (`<pkg>/<path>`, `<pkg>` from the `build/<pkg>-<hash>/out/` of the lcov `SF:`);
   two builds of one package merge.

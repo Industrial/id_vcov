@@ -2,8 +2,9 @@
 --
 -- Each generated line lcov measured is test code (dropped), compiler-only
 -- (`-` in the map, dropped), or a line of a `.vlt` file. Test code is every
--- `#[cfg(test)]` item and every line of a `.vlt` file under `tests/` (its map
--- path, relative to its package, starts with `tests/`): integration tests.
+-- `#[cfg(test)]` item and every line of a `.vlt` file under a test root (its
+-- map path, relative to its package, starts with `tests/`, `spec/` or
+-- `changes/`): integration tests, id_vbdd specs and change trees.
 -- A `.vlt` line is
 -- covered only when every generated line behind it ran: Voltaic folds a guard
 -- ladder's arms onto one line (Industrial/voltaic#734), so a line where only
@@ -59,12 +60,19 @@ generated map_text rust_text =
     tests = test_lines rust_text,
   })
 
+-- Whether a map path (relative to its package) is under a test root: `tests/`
+-- (integration tests), `spec/` (id_vbdd specs, `spec/unit/<m>.vlt` among them)
+-- or `changes/` (id_vbdd change trees). Fixed here, not a setting, and only at
+-- the top of the package: `src/spec/a.vlt` is product code.
+pub test_root : &str -> bool
+test_root source = source.starts_with "tests/" || source.starts_with "spec/" || source.starts_with "changes/"
+
 pub fate : &Generated -> u32 -> Result Fate String
 fate g line =
   found = g.map.lines.get (&line)
   | g.tests.contains (&line)           = Ok Fate::Test
   | found.is_none ()                   = Err "the generated file of {g.map.source} has a measured line {line} its map does not have: the map is stale"
-  | g.map.source.starts_with "tests/" = Ok Fate::Test
+  | test_root (&g.map.source)          = Ok Fate::Test
   | found is Some (Some at)            = Ok (Fate::Source (*at))
   | _                                  = Ok Fate::Synthetic
 
@@ -275,6 +283,21 @@ test "a .vlt file under tests/ is test code: its lines are dropped, a stale map 
   files = (measure (&lcov) (&gens) "/r").expect "measured"
   paths = (files.iter ().map (\f -> f.path.clone ())).collect () : Vec String
   assert_eq! \-> paths \-> ["src/tests/a.vlt".to_string ()].to_vec ()
+
+test "spec/ and changes/ are test roots like tests/; the same names deeper are product code"
+  assert! \-> test_root "tests/vlt/a.vlt" && test_root "spec/a.vlt" && test_root "spec/unit/a.vlt" && test_root "changes/c1.vlt"
+  assert! \-> !(test_root "src/spec/a.vlt") && !(test_root "src/changes/a.vlt") && !(test_root "specs/a.vlt") && !(test_root "spec.vlt")
+  sp    = gen (map_of "spec/unit/a.vlt" ([(1, Some 1), (2, Some 2)].to_vec ())) (&[])
+  ch    = gen (map_of "changes/c.vlt" ([(1, Some 1)].to_vec ())) (&[])
+  inner = gen (map_of "src/spec/a.vlt" ([(1, Some 1)].to_vec ())) (&[])
+  assert_eq! \-> fate (&sp) 1 \-> Ok Fate::Test
+  assert! \-> (fate (&sp) 3).is_err ()
+  lcov  = [("/o/sp.rs".to_string (), counts (&[(1, 1), (2, 0)])), ("/o/ch.rs".to_string (), counts (&[(1, 0)])), ("/o/in.rs".to_string (), counts (&[(1, 1)]))].into_iter ().collect () : Lcov
+  gens  = [("/o/sp.rs".to_string (), sp), ("/o/ch.rs".to_string (), ch), ("/o/in.rs".to_string (), inner)].into_iter ().collect () : BTreeMap String Generated
+  files = (measure (&lcov) (&gens) "/r").expect "measured"
+  paths = (files.iter ().map (\f -> f.path.clone ())).collect () : Vec String
+  assert_eq! \-> paths \-> ["src/spec/a.vlt".to_string ()].to_vec ()
+  assert_eq! \-> total (&files) \-> Summary { lines = 1, covered = 1, partial = 0, reached = 1 }
 
 test "the package of a generated file is the <pkg> of build/<pkg>-<hash>/out/"
   assert_eq! \-> package "/r/target/llvm-cov-target/debug/build/id_vcov-0a1b2c/out/measure.rs" \-> "id_vcov"

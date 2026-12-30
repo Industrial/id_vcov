@@ -90,3 +90,21 @@ test "help and version"
   number = env! \-> "CARGO_PKG_VERSION"
   want = "id_vcov {number}\n"
   assert_eq! \-> out (&version) \-> want
+
+test "--baseline: the binary's own JSON report is its baseline; a lost line fails check and is named"
+  dir = (std::env::temp_dir ()).join (format! \-> "id_vcov-baseline-{std::process::id ()}")
+  (std::fs::create_dir_all (&dir)).expect "a directory"
+  json = out (&vcov (&["report", "--lcov", VOOMKILLER, "--format", "json"]))
+  assert! \-> json.contains "\"path\":\"src/live.vlt\"" && json.contains "\"covered_lines\":[" \-> "{json}"
+  same = dir.join "same.json"
+  (std::fs::write (&same) (&json)).expect "written"
+  held = vcov (&["check", "--lcov", VOOMKILLER, "--min", "85", "--baseline", (same.to_str ()).expect "a utf-8 path"])
+  assert_eq! \-> held.status.code () \-> Some 0 \-> "{err (&held)}"
+  assert! \-> (out (&held)).ends_with (&"baseline {same.display ()}: met, every line it covered is covered\n") \-> "{out (&held)}"
+  -- Claim live.vlt:124, uncovered in this run, was covered in the baseline.
+  more = dir.join "more.json"
+  (std::fs::write (&more) (json.replacen "\"covered_lines\":[" "\"covered_lines\":[124," 2)).expect "written"
+  lost = vcov (&["check", "--lcov", VOOMKILLER, "--min", "85", "--baseline", (more.to_str ()).expect "a utf-8 path"])
+  assert_eq! \-> lost.status.code () \-> Some 1
+  assert! \-> (out (&lost)).contains "  src/live.vlt:124\n" \-> "{out (&lost)}"
+  (std::fs::remove_dir_all (&dir)).ok ()
